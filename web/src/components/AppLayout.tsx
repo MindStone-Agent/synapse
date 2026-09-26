@@ -1,5 +1,5 @@
 import { useEffect, useState, type MouseEvent as ReactMouseEvent } from 'react'
-import { Link, NavLink, Outlet } from 'react-router-dom'
+import { Link, NavLink, Outlet, useLocation } from 'react-router-dom'
 import { useMe, useLogout } from '../lib/auth'
 import { useMyChannels } from '../lib/messages'
 import { ThemeToggle } from './ThemeToggle'
@@ -10,7 +10,33 @@ import { Wordmark } from './Wordmark'
  *   - Header (slim, dotted-rule beneath): wordmark left, nav middle, user chip + theme right.
  *   - Sidebar (channel list — sparse for v1 with one channel).
  *   - Main outlet.
+ *
+ * Below the md breakpoint the sidebar is an overlay drawer with its own
+ * open state (closed by default, not persisted, so the desktop preference
+ * never opens a drawer over the messages on a phone). It closes on a tap
+ * outside, on Escape, and when a channel is chosen (synapse#16). The drawer
+ * and its backdrop sit below the sticky header (z-20), so the toggle stays
+ * tappable while the drawer is open.
  */
+
+const MOBILE_QUERY = '(max-width: 767px)'
+
+function useIsMobile(): boolean {
+  const [mobile, setMobile] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia(MOBILE_QUERY).matches
+      : false,
+  )
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia(MOBILE_QUERY)
+    const onChange = () => setMobile(mq.matches)
+    onChange()
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+  return mobile
+}
 export function AppLayout() {
   const { data: me } = useMe()
   const logout = useLogout()
@@ -31,6 +57,28 @@ export function AppLayout() {
       // ignore — private mode / storage disabled
     }
   }, [sidebarOpen])
+
+  // Phone drawer — separate from the desktop preference above.
+  const isMobile = useIsMobile()
+  const [mobileOpen, setMobileOpen] = useState(false)
+  const location = useLocation()
+  // Close the drawer when the route changes (a channel was chosen) or the
+  // layout leaves phone width. Adjusted during render, not in an effect.
+  const drawerKey = `${location.pathname}|${isMobile}`
+  const [lastDrawerKey, setLastDrawerKey] = useState(drawerKey)
+  if (drawerKey !== lastDrawerKey) {
+    setLastDrawerKey(drawerKey)
+    setMobileOpen(false)
+  }
+  useEffect(() => {
+    if (!mobileOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileOpen(false)
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [mobileOpen])
+  const open = isMobile ? mobileOpen : sidebarOpen
 
   // Sidebar width — draggable resize, persisted, clamped 180–480px.
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
@@ -80,10 +128,14 @@ export function AppLayout() {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setSidebarOpen((open) => !open)}
-            aria-label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
-            aria-pressed={sidebarOpen}
-            title={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+            onClick={() =>
+              isMobile ? setMobileOpen((o) => !o) : setSidebarOpen((o) => !o)
+            }
+            aria-label={open ? 'Hide sidebar' : 'Show sidebar'}
+            aria-pressed={open}
+            aria-expanded={open}
+            aria-controls="channel-sidebar"
+            title={open ? 'Hide sidebar' : 'Show sidebar'}
             className="inline-flex items-center justify-center rounded-md p-1.5 transition-colors"
             style={{ color: 'var(--muted)', border: '1px solid var(--border-soft)' }}
           >
@@ -134,9 +186,30 @@ export function AppLayout() {
       </header>
 
       <div className="flex flex-1">
+        {isMobile && mobileOpen && (
+          <div
+            aria-hidden
+            onClick={() => setMobileOpen(false)}
+            className="fixed inset-0 z-10 md:hidden"
+            style={{ background: 'color-mix(in srgb, var(--bg) 40%, rgba(0,0,0,0.45))' }}
+          />
+        )}
         <aside
-          className={`hidden shrink-0 overflow-y-auto px-5 py-6 ${sidebarOpen ? 'md:block' : ''}`}
-          style={{ width: sidebarOpen ? sidebarWidth : undefined }}
+          id="channel-sidebar"
+          className={`shrink-0 overflow-y-auto px-5 py-6 ${
+            isMobile
+              ? mobileOpen
+                ? 'fixed inset-y-0 left-0 z-[15] block w-72 max-w-[85vw] pt-20 shadow-xl'
+                : 'hidden'
+              : sidebarOpen
+                ? 'hidden md:block'
+                : 'hidden'
+          }`}
+          style={
+            isMobile
+              ? { background: 'var(--bg)', borderRight: '1px solid var(--divider)' }
+              : { width: sidebarOpen ? sidebarWidth : undefined }
+          }
         >
           <p
             className="text-[10px] uppercase tracking-[0.2em] mb-3"
