@@ -1,0 +1,13 @@
+# UAT overlay: a throwaway Synapse on 127.0.0.1:${SYNAPSE_UAT_PORT:-18080}
+# under its own compose project (default synapse-uat), so it never touches a
+# dev stack on :8080. `ports: !override` needs Docker Compose 2.24.4 or newer.
+services:
+  api:
+    image: synapse-api:${SYNAPSE_UAT_PROJECT:-synapse-uat}
+    environment:
+      # No UAT account is an admin; the checks run as an ordinary member.
+      SYNAPSE_ADMIN_HANDLES: uat-admin
+  web:
+    image: synapse-web:${SYNAPSE_UAT_PROJECT:-synapse-uat}
+    ports: !override
+      - "127.0.0.1:${SYNAPSE_UAT_PORT:-18080}:8080"

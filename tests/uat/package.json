@@ -1,0 +1,15 @@
+{
+  "name": "synapse-uat",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "test:keep": "SYNAPSE_UAT_KEEP=1 playwright test",
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.55.0",
+    "@types/node": "^24.12.2",
+    "typescript": "~5.9.3"
+  }
+}
