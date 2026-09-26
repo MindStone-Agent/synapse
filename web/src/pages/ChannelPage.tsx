@@ -1,10 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { useMe } from '../lib/auth'
 import { Composer } from '../components/Composer'
 import { MessageBody } from '../components/MessageBody'
 import { formatTimestamp, parseTimestamp, shouldGroup } from '../lib/format'
-import { useChannelLiveSync, useChannelMessages, type Message } from '../lib/messages'
+import { useChannelLiveSync, useChannelMessages, useScrollback, type Message } from '../lib/messages'
 import type { StreamStatus } from '../lib/realtime'
 
 // Per-channel last-read marker (the created_at of the newest message the
@@ -29,10 +29,41 @@ function setLastRead(slug: string, isoTs: string): void {
 export function ChannelPage() {
   const { slug = 'team-ops' } = useParams<{ slug: string }>()
   const { data: me } = useMe()
-  const { data: messages, isLoading, isError, error, refetch } = useChannelMessages(slug)
+  const { data: latest, isLoading, isError, error, refetch } = useChannelMessages(slug)
+  const { messages, loadOlder, loadingOlder, exhausted, olderError } = useScrollback(slug, latest)
   const streamStatus = useChannelLiveSync(slug)
 
   const scrollerRef = useRef<HTMLDivElement>(null)
+
+  // Scrollback anchoring (synapse#15): when older messages are prepended, keep
+  // what the reader is looking at in place by adding the height that appeared
+  // above it. Measured in a layout effect (after commit, before paint); the
+  // scroller sets overflow-anchor: none so the browser's own anchoring can't
+  // adjust a second time.
+  const heightRef = useRef(0)
+  const firstIdRef = useRef<string | null>(null)
+  useLayoutEffect(() => {
+    const el = scrollerRef.current
+    const firstId = messages?.[0]?.id ?? null
+    if (el) {
+      if (firstIdRef.current && firstId && firstId !== firstIdRef.current && heightRef.current > 0) {
+        el.scrollTop += el.scrollHeight - heightRef.current
+      }
+      heightRef.current = el.scrollHeight
+    }
+    firstIdRef.current = firstId
+  })
+
+  const [showJump, setShowJump] = useState(false)
+  const requestOlder = useCallback(() => {
+    if (!loadingOlder && !exhausted) void loadOlder()
+  }, [loadOlder, loadingOlder, exhausted])
+  function jumpToLatest() {
+    const el = scrollerRef.current
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    setShowJump(false)
+  }
   const lastIdRef = useRef<string | null>(null)
 
   // Unread divider: id of the first message the reader hasn't seen, or null
@@ -121,7 +152,10 @@ export function ChannelPage() {
   function handleScroll() {
     const el = scrollerRef.current
     if (!el || !messages || messages.length === 0) return
+    heightRef.current = el.scrollHeight
+    if (el.scrollTop < 200) requestOlder()
     const distanceFromBottom = el.scrollHeight - (el.scrollTop + el.clientHeight)
+    setShowJump(distanceFromBottom > 400)
     if (distanceFromBottom < 80) {
       const newest = messages[messages.length - 1]
       lastReadIdRef.current = newest.id
@@ -136,17 +170,38 @@ export function ChannelPage() {
     <section className="flex h-[calc(100vh-65px)] flex-col">
       <ChannelHeader slug={slug} streamStatus={streamStatus} />
 
-      <div
-        ref={scrollerRef}
-        onScroll={handleScroll}
-        className="flex-1 overflow-y-auto px-8 py-6"
-        style={{ scrollbarColor: 'var(--border) transparent' }}
-      >
-        {isLoading && <LoadingState />}
-        {isError && <ErrorState message={(error as Error).message} onRetry={() => refetch()} />}
-        {messages && messages.length === 0 && <EmptyState slug={slug} />}
-        {messages && messages.length > 0 && (
-          <MessageList messages={messages} meHandle={me.handle} firstUnreadId={firstUnreadId} />
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <div
+          ref={scrollerRef}
+          onScroll={handleScroll}
+          className="flex-1 overflow-y-auto px-8 py-6"
+          style={{ scrollbarColor: 'var(--border) transparent', overflowAnchor: 'none' }}
+        >
+          {isLoading && <LoadingState />}
+          {isError && <ErrorState message={(error as Error).message} onRetry={() => refetch()} />}
+          {messages && messages.length === 0 && <EmptyState slug={slug} />}
+          {messages && messages.length > 0 && (
+            <>
+              <HistoryEdge
+                slug={slug}
+                exhausted={exhausted}
+                loading={loadingOlder}
+                error={olderError}
+                onLoadOlder={requestOlder}
+              />
+              <MessageList messages={messages} meHandle={me.handle} firstUnreadId={firstUnreadId} />
+            </>
+          )}
+        </div>
+        {(showJump || firstUnreadId !== null) && messages && messages.length > 0 && (
+          <button
+            type="button"
+            onClick={jumpToLatest}
+            className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full px-3 py-1 text-xs shadow"
+            style={{ background: 'var(--accent-soft)', color: 'var(--text-strong)', border: '1px solid var(--border-soft)' }}
+          >
+            {firstUnreadId !== null ? 'New messages · jump to latest ↓' : 'Jump to latest ↓'}
+          </button>
         )}
       </div>
 
@@ -207,6 +262,38 @@ function StreamIndicator({ status }: { status: StreamStatus }) {
       />
       {label}
     </span>
+  )
+}
+
+function HistoryEdge({
+  slug,
+  exhausted,
+  loading,
+  error,
+  onLoadOlder,
+}: {
+  slug: string
+  exhausted: boolean
+  loading: boolean
+  error: string | null
+  onLoadOlder: () => void
+}) {
+  return (
+    <div className="mx-auto mb-4 flex max-w-3xl justify-center text-xs" style={{ color: 'var(--muted)' }}>
+      {exhausted ? (
+        <span>Beginning of #{slug}</span>
+      ) : (
+        <button
+          type="button"
+          onClick={onLoadOlder}
+          disabled={loading}
+          className="rounded-md px-3 py-1"
+          style={{ border: '1px solid var(--border-soft)' }}
+        >
+          {loading ? 'Loading older messages…' : error ? 'Couldn’t load older messages · retry' : 'Load older messages'}
+        </button>
+      )}
+    </div>
   )
 }
 
