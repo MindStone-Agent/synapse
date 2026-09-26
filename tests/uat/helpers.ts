@@ -19,7 +19,6 @@ export interface PageUat {
   seeds: () => number[]
   centerOn: (n: number) => boolean
   farFromTop: () => boolean
-  tappable: (x: number, y: number, label: string) => boolean
   toTop: () => { text: string; y: number } | null
   up: (px: number) => void
   middle: () => { text: string; y: number } | null
@@ -111,15 +110,6 @@ function installPageHelpers(): void {
       const first = seeds()[0]
       if (!sc || !first) return false
       return sc.getBoundingClientRect().top - first.el.getBoundingClientRect().bottom > sc.clientHeight / 2
-    },
-    /** True when the point is on screen and the topmost element there carries `label` (the control itself, not something covering it). */
-    tappable: (x: number, y: number, label: string) => {
-      if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return false
-      const hit = document.elementFromPoint(x, y)
-      const control = hit?.closest('button, a, [role="button"], [role="link"]')
-      if (!control) return false
-      const name = (control.getAttribute('aria-label') ?? control.textContent ?? '').trim()
-      return name === label
     },
     /** The fully visible message nearest the vertical middle of the pane. */
     middle: () => {
@@ -221,18 +211,24 @@ export function control(page: Page, name: RegExp): Locator {
  * blame on the fix. Where the control sits (in the list, above it, in the
  * header) doesn't matter.
  */
-export async function pressIfTappable(page: Page, target: Locator): Promise<boolean> {
-  if (!(await target.isVisible())) return false
-  const box = await target.boundingBox()
-  if (!box) return false
-  const label = ((await target.getAttribute('aria-label')) ?? (await target.textContent()) ?? '').trim()
-  const ok = await page.evaluate(([x, y, l]) => window.__uat.tappable(x as number, y as number, l as string), [
-    box.x + box.width / 2,
-    box.y + box.height / 2,
-    label,
-  ])
-  if (ok) await press(page, target)
-  return ok
+export async function pressIfTappable(target: Locator): Promise<boolean> {
+  // Check and click in one synchronous step inside the page. A separate
+  // Playwright click could land after a load has moved the control off
+  // screen, and would scroll it back into view first: a jump the checks would
+  // then blame on the fix. evaluateAll never waits for a missing element.
+  return target.evaluateAll((els) => {
+    const el = els[0] as HTMLElement | undefined
+    if (!el) return false
+    if ((el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') return false
+    const r = el.getBoundingClientRect()
+    const x = r.left + r.width / 2
+    const y = r.top + r.height / 2
+    if (r.width === 0 || r.height === 0 || x < 0 || y < 0 || x > innerWidth || y > innerHeight) return false
+    const hit = document.elementFromPoint(x, y)
+    if (!hit || !(hit === el || el.contains(hit))) return false
+    el.click()
+    return true
+  })
 }
 
 /** Count message-list requests in flight. */
@@ -251,9 +247,9 @@ export function trackMessageRequests(page: Page): () => number {
 }
 
 /** Tap on touch devices, click otherwise. */
-export async function press(page: Page, target: Locator): Promise<void> {
+export async function press(page: Page, target: Locator, timeout?: number): Promise<void> {
   const touch = await page.evaluate(() => navigator.maxTouchPoints > 0)
-  if (!touch) return target.click()
+  if (!touch) return target.click(timeout === undefined ? undefined : { timeout })
   const box = await target.boundingBox()
   if (!box) throw new Error('press: target has no box')
   await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)

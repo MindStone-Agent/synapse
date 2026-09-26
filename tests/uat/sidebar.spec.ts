@@ -11,9 +11,10 @@ const otherChannel = (page: Page) => page.getByRole('link', { name: /uat-b/ }).f
  * counts as "visible" to Playwright, so visibility alone can't be used.
  */
 async function sidebarIsOpen(page: Page): Promise<boolean> {
-  const link = otherChannel(page)
-  if ((await link.count()) === 0) return false
-  return link.evaluate((el) => {
+  // evaluateAll reads whatever matches right now and never waits: a link that
+  // disappears mid-check (a closing drawer) must read as closed, not hang.
+  return page.getByRole('link', { name: /uat-b/ }).evaluateAll((els) =>
+    els.some((el) => {
     const r = el.getBoundingClientRect()
     if (r.width === 0 || r.height === 0) return false
     const x = r.left + r.width / 2
@@ -24,7 +25,8 @@ async function sidebarIsOpen(page: Page): Promise<boolean> {
     }
     const hit = document.elementFromPoint(x, y)
     return !!hit && (hit === el || el.contains(hit))
-  })
+    }),
+  )
 }
 
 const expectOpen = (page: Page, open: boolean, message: string) =>
