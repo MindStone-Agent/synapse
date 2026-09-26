@@ -11,7 +11,7 @@ const min = (xs: number[]) => Math.min(...xs)
 /** Scroll to the top and use a "load older" control if one is in view. */
 async function pageBackOnce(page: Page): Promise<void> {
   await page.evaluate(() => window.__uat.toTop())
-  await pressIfTappable(page, control(page, OLDER))
+  await pressIfTappable(control(page, OLDER))
   await page.waitForTimeout(600)
 }
 
@@ -61,7 +61,7 @@ test.describe('#15 scrollback', () => {
     await expect
       .poll(
         async () => {
-          if (!pressed) pressed = await pressIfTappable(page, control(page, OLDER))
+          if (!pressed) pressed = await pressIfTappable(control(page, OLDER))
           return min(await renderedSeeds(page))
         },
         { message: 'older messages should load when the reader reaches the top', timeout: 15_000 },
