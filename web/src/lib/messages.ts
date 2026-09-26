@@ -1,4 +1,4 @@
-import { useCallback } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from './api'
 import { useChannelStream, type StreamEvent, type StreamStatus } from './realtime'
@@ -61,6 +61,93 @@ export function useChannelMessages(slug: string) {
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
   })
+}
+
+const byTime = (a: Message, b: Message) =>
+  a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id)
+
+/**
+ * The server's scrollback cursor for a message: base64url("<created_at>|<id>"),
+ * unpadded, mirroring api/cursors.py. Used as `before=` to fetch the page of
+ * messages strictly older than `m`.
+ */
+export function cursorFor(m: Message): string {
+  const raw = `${m.created_at}|${m.id}`
+  const b64 = btoa(String.fromCharCode(...new TextEncoder().encode(raw)))
+  return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+const OLDER_PAGE = 100
+
+/**
+ * Scrollback (synapse#15): older pages on demand, merged with the live latest
+ * window from `useChannelMessages`.
+ *
+ * Every message seen in this channel is kept, so a poll or reconnect that
+ * replaces the latest-50 window can never open a gap between what the reader
+ * already scrolled through and the newest messages.
+ */
+export function useScrollback(slug: string, latest: Message[] | undefined) {
+  type State = {
+    slug: string
+    seen: Message[]
+    latest: Message[] | undefined
+    exhausted: boolean
+    loading: boolean
+    error: string | null
+  }
+  const fresh = (s: string): State => ({ slug: s, seen: [], latest: undefined, exhausted: false, loading: false, error: null })
+  const [state, setState] = useState<State>(() => fresh(slug))
+  const inflight = useRef(false)
+
+  // Adjust state while rendering when the channel or the live window changes
+  // (React's "storing information from previous renders" pattern): a new
+  // channel starts fresh; each new latest window is merged into everything
+  // seen, so replacing it can't open a gap.
+  let current = state
+  if (current.slug !== slug) current = fresh(slug)
+  if (latest && latest !== current.latest) current = { ...current, latest, seen: mergeMessages(current.seen, latest) }
+  if (current !== state) setState(current)
+
+  const messages = current.latest === undefined && current.seen.length === 0 ? undefined : current.seen
+
+  const loadOlder = useCallback(async () => {
+    const oldest = messages?.[0]
+    if (!oldest || inflight.current || current.exhausted) return
+    const forSlug = slug
+    inflight.current = true
+    setState((s) => (s.slug === forSlug ? { ...s, loading: true, error: null } : s))
+    try {
+      const page = await api<MessagesPage>(
+        `/v1/messages?channel=${encodeURIComponent(forSlug)}&limit=${OLDER_PAGE}&order=desc&before=${encodeURIComponent(cursorFor(oldest))}`,
+      )
+      setState((s) =>
+        s.slug === forSlug
+          ? { ...s, seen: mergeMessages(s.seen, page.messages), exhausted: !page.next_cursor, loading: false }
+          : s,
+      )
+    } catch (err) {
+      const message = (err as Error).message || 'failed to load older messages'
+      setState((s) => (s.slug === forSlug ? { ...s, loading: false, error: message } : s))
+    } finally {
+      inflight.current = false
+    }
+  }, [messages, slug, current.exhausted])
+
+  return {
+    messages,
+    loadOlder,
+    loadingOlder: current.loading,
+    exhausted: current.exhausted,
+    olderError: current.error,
+  }
+}
+
+function mergeMessages(a: Message[], b: Message[]): Message[] {
+  const map = new Map<string, Message>()
+  for (const m of a) map.set(m.id, m)
+  for (const m of b) map.set(m.id, m)
+  return [...map.values()].sort(byTime)
 }
 
 /**

@@ -1,6 +1,6 @@
 """Messages routes — Phase 1.
 
-GET  /v1/messages?channel=&since=&mentions_me=&limit=  agent polling
+GET  /v1/messages?channel=&since=&before=&mentions_me=&limit=&order=  polling (since) and scrollback (before, desc)
 POST /v1/messages                                       send a message
 
 Reactions, edit, delete, and search land in phase 2.
@@ -68,6 +68,13 @@ class PostMessageBody(BaseModel):
 def list_messages(
     channel: str = Query(..., description="Channel slug"),
     since: str | None = Query(default=None, description="Opaque cursor from a previous response"),
+    before: str | None = Query(
+        default=None,
+        description=(
+            "Opaque cursor: only messages strictly older than it. With order=desc, "
+            "pass a page's next_cursor to fetch the page before it (scrollback)."
+        ),
+    ),
     mentions_me: bool = Query(default=False, description="Filter to messages mentioning me"),
     limit: int = Query(default=50, ge=1, le=200),
     order: str = Query(
@@ -98,6 +105,22 @@ def list_messages(
             or_(
                 Message.created_at > ts,
                 and_(Message.created_at == ts, Message.id > mid),
+            )
+        )
+
+    if before:
+        try:
+            bts, bmid = decode_cursor(before)
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid `before` cursor",
+            )
+        # Strictly older, same tie-break as `since` mirrored.
+        stmt = stmt.where(
+            or_(
+                Message.created_at < bts,
+                and_(Message.created_at == bts, Message.id < bmid),
             )
         )
 
