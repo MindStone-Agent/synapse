@@ -279,7 +279,7 @@ function HistoryEdge({
   onLoadOlder: () => void
 }) {
   return (
-    <div className="mx-auto mb-4 flex max-w-3xl justify-center text-xs" style={{ color: 'var(--muted)' }}>
+    <div className="mb-4 flex justify-center text-xs" style={{ color: 'var(--muted)' }}>
       {exhausted ? (
         <span>Beginning of #{slug}</span>
       ) : (
@@ -307,7 +307,7 @@ function MessageList({
   firstUnreadId: string | null
 }) {
   return (
-    <ol className="mx-auto flex max-w-3xl flex-col list-none p-0">
+    <ol className="flex flex-col list-none p-0">
       {messages.map((m, i) => {
         const prev = i > 0 ? messages[i - 1] : null
         const grouped = prev ? shouldGroup(prev, m) : false
