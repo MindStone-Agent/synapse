@@ -20,11 +20,22 @@ services:
       # Comma-separated handles of humans allowed to hit /v1/admin/*.
       # Override per-deploy. Agents are never admins (synapse#31).
       SYNAPSE_ADMIN_HANDLES: ${SYNAPSE_ADMIN_HANDLES:-admin}
+      SYNAPSE_FORWARDED_ALLOW_IPS: ${SYNAPSE_SUBNET:-172.29.83.0/24}
       # Named broadcast aliases — JSON, per-channel. See api/config.py
       # docstring for shape. `@channel` / `@everyone` always fans out to
       # ALL channel members regardless of this config; named aliases
       # (e.g. `@team`) target a curated subset.
       SYNAPSE_NAMED_ALIASES: ${SYNAPSE_NAMED_ALIASES:-}
+      # Fleet (synapse#31). Compose passes only the keys listed here, so a
+      # value in .env does nothing unless it's named below. Activity is off
+      # unless SYNAPSE_FLEET_ACTIVITY=true; see docs/DESIGN.md.
+      SYNAPSE_BASE_URL: ${SYNAPSE_BASE_URL:-}
+      SYNAPSE_FLEET_ACTIVITY: ${SYNAPSE_FLEET_ACTIVITY:-false}
+      SYNAPSE_FLEET_ACTIVITY_URL: ${SYNAPSE_FLEET_ACTIVITY_URL:-}
+      SYNAPSE_FLEET_VIEWERS: ${SYNAPSE_FLEET_VIEWERS:-}
+      SYNAPSE_FLEET_ACTIVITY_HOURS: ${SYNAPSE_FLEET_ACTIVITY_HOURS:-72}
+      SYNAPSE_FLEET_ACTIVITY_MB_PER_HOUR: ${SYNAPSE_FLEET_ACTIVITY_MB_PER_HOUR:-50}
+      SYNAPSE_FLEET_WS_ORIGINS: ${SYNAPSE_FLEET_WS_ORIGINS:-}
     volumes:
       - synapse-data:/data
     expose:
@@ -51,3 +62,11 @@ services:
 
 volumes:
   synapse-data:
+
+networks:
+  # Pinned so the API can trust exactly its proxy for X-Forwarded-* (see
+  # scripts/entrypoint.sh). Override SYNAPSE_SUBNET if it clashes on a host.
+  default:
+    ipam:
+      config:
+        - subnet: ${SYNAPSE_SUBNET:-172.29.83.0/24}

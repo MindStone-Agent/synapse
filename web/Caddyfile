@@ -6,16 +6,20 @@
 #     web-builder image's dist output)
 #   - Proxies /v1/* and /v1/ws to the FastAPI container at api:8000
 #
-# In prod (docker-compose.prod.yml overlay):
-#   - Listens on :443 with auto-cert via Let's Encrypt
-#   - Otherwise identical routing
+# Two listeners, same routing, differing only in the X-Forwarded-Proto they
+# tell the API (synapse#31: activity is accepted only over TLS):
+#   - :8080, the LAN/plain listener: always "http", whatever a client sends.
+#   - :8444, for `tailscale serve` (TLS terminates there): always "https".
+#     Publish it on host loopback only (docker-compose.prod.yml), so nothing
+#     but a process on the host, i.e. tailscale serve, can reach it.
+# The API trusts X-Forwarded-* only from the compose subnet (entrypoint.sh).
 
 {
     auto_https off
     admin off
 }
 
-:8080 {
+(synapse) {
     encode gzip zstd
 
     # WebSocket: must come before the generic /v1/* catch-all
@@ -25,13 +29,17 @@
         header Upgrade websocket
     }
     handle @websocket {
-        reverse_proxy api:8000
+        reverse_proxy api:8000 {
+            header_up X-Forwarded-Proto {args[0]}
+        }
     }
 
-    # REST API — preserve the /v1 prefix so API routes are
-    # path-consistent whether reached via Caddy or directly.
+    # REST API (and /v1/fleet/ws) — preserve the /v1 prefix so API routes
+    # are path-consistent whether reached via Caddy or directly.
     handle /v1/* {
-        reverse_proxy api:8000
+        reverse_proxy api:8000 {
+            header_up X-Forwarded-Proto {args[0]}
+        }
     }
 
     # Static React build — fallback to index.html for SPA routes
@@ -45,4 +53,12 @@
         output stdout
         format console
     }
+}
+
+:8080 {
+    import synapse http
+}
+
+:8444 {
+    import synapse https
 }

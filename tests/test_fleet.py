@@ -467,7 +467,8 @@ def test_ws_streams_cards_to_humans_only(app_client):
     human = _login(app_client, "fl-h11")
     sid = "s-" + uuid.uuid4().hex
     with human.websocket_connect("/v1/fleet/ws") as ws:
-        assert ws.receive_json() == {"type": "hello", "channel": "fleet"}
+        hello = ws.receive_json()
+        assert (hello["type"], hello["channel"]) == ("hello", "fleet")
         assert _post(app_client, tok, [_ev("turn.started", sid)]).status_code == 202
         for _ in range(20):
             msg = ws.receive_json()
@@ -766,7 +767,8 @@ def test_redaction_catches_secrets_and_spares_identifiers():
     for secret in ("pass: hunter2hunter2", "pwd=abc", "AbCdEf0123456789AbCdEf0123456789xyz",
                    "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4f",
                    "sk_live_abcdefgh1234", "postgres://user:pw@db.local/x"):
-        assert "[redacted]" in subject(f"rotate {secret} now"), secret
+        out = subject(f"rotate {secret} now")
+        assert "redacted" in out.lower() and secret not in out, secret
     assert subject("bypass: on") == "bypass: on"
     assert len(subject("x " * 200)) <= 120
 
@@ -957,7 +959,7 @@ def test_integrity_error_retry_reads_the_winning_row(app_client, monkeypatch):
     now = fleet.now_utc()
     with SessionFactory() as db:
         ev = fleet.clean_event(_ev("turn.started", sid), now)
-        ids, rejected = fleet.ingest(db, acc_id, [(0, ev)], now)
+        ids, rejected, _ = fleet.ingest(db, acc_id, [(0, ev)], now)
     assert len(ids) == 1 and not rejected
     with SessionFactory() as db:
         rows = db.query(FleetSession).filter_by(session_id=sid).all()
@@ -1267,7 +1269,9 @@ def test_rate_limit_charges_per_event(app_client, monkeypatch):
     sid = "s-" + uuid.uuid4().hex
     assert _post(app_client, tok, [_ev("turn.started", sid)] * 6).status_code == 202  # 4 left
     r = _post(app_client, tok, [_ev("turn.started", sid)] * 5)  # 1 + 4 needed, 3 left after 1
-    assert r.status_code == 429 and int(r.headers["retry-after"]) >= 1
+    # Retry-After covers the whole retry, first token included: 5 - 3 = 2
+    # tokens at 0.01/s is 200 s (Plumb's nit: it said 100, one token short).
+    assert r.status_code == 429 and int(r.headers["retry-after"]) == 200
     assert _post(app_client, tok, [_ev("turn.started", sid)] * 3).status_code == 202  # 1 + 2
     assert _post(app_client, tok, [_ev("turn.started", sid)]).status_code == 429
 
@@ -1293,7 +1297,7 @@ def test_redaction_runs_before_the_cut():
         return ev.payload.get("subject")
 
     out = subject("sk-" + "A" * 385 + " ghp_" + "B" * 36)
-    assert "ghp_" not in out and "B" not in out, out
+    assert "ghp_B" not in out and "BBBB" not in out, out
     cwd = clean_event({"type": "session.started", "session_id": "s1",
                        "payload": {"cwd_name": "/w/" + "sk-" + "C" * 600}}, _now())
     assert "C" not in (cwd.payload.get("cwd_name") or "")
@@ -1358,3 +1362,42 @@ def test_ws_closes_when_the_session_ends(app_client, monkeypatch):
         th.start()
         th.join(10)
         assert got.get("code") == 1008, "socket still open after its session expired"
+
+
+def test_long_mcp_tool_names_are_kept():
+    """#144 review: real MCP tool names run 73 to 78 characters, which the old
+    64 limit dropped whole, so the board showed no last tool."""
+    from api.fleet import clean_event
+
+    name = "mcp__plugin_adobe-for-creativity_Adobe_for_creativity__complete_authentication"
+    ev = clean_event({"type": "tool", "session_id": "s1", "payload": {"tool_name": name}}, _now())
+    assert ev.payload == {"tool_name": name}
+    ev = clean_event({"type": "tool", "session_id": "s1",
+                      "payload": {"tool_name": "x" * 129}}, _now())
+    assert ev.payload == {}
+
+
+def test_short_free_text_far_over_its_cap_is_dropped_unread(monkeypatch):
+    """Round-3 security review: a 64 KB subject cost one rate token and about
+    240 ms of redaction. Far over its cap it's dropped whole, before any
+    redaction runs, so it costs nothing and leaves no half secret."""
+    from api import fleet, fleet_redact
+    from api.fleet import clean_event
+
+    calls = []
+    real = fleet_redact.redact_preview
+    monkeypatch.setattr(fleet_redact, "redact_preview", lambda v: calls.append(len(v)) or real(v))
+    big = " ".join(f"db_password=v{i:06x}" for i in range(3000))
+    for etype, field, extra in (("task.created", "subject", {"task_id": "t"}),
+                                ("subagent.started", "description", {})):
+        ev = clean_event({"type": etype, "session_id": "s1", "agent_id": "a1",
+                          "payload": {**extra, field: big}}, _now())
+        assert field not in ev.payload
+    ev = clean_event({"type": "session.started", "session_id": "s1",
+                      "payload": {"cwd_name": "/w/" + "d" * 4000}}, _now())
+    assert "cwd_name" not in ev.payload
+    assert calls == []
+    ok = clean_event({"type": "task.created", "session_id": "s1",
+                      "payload": {"task_id": "t", "subject": "word " * 96}}, _now())
+    assert ok.payload["subject"] and calls  # at the factor it's still redacted and cut
+    assert fleet.SHORT_TEXT_RAW_FACTOR == 4

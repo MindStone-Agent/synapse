@@ -1,0 +1,354 @@
+"""Server-side redaction of Fleet activity previews (synapse#31): the vendored
+MS4CC scrubber is pinned, the shared fixtures pass, and no rule goes slow."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+from api.fleet_redact import redact_preview
+
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURES = json.loads((ROOT / "tests/fixtures/fleet_secrets.json").read_text())
+
+# MS4CC main 5541eb1, orchestrator/hooks/scrubber.py (last changed 0b3a52d).
+SCRUBBER_SHA256 = "7fb80e047285eb9b743fd445f225053d2a0f4acd44d53971ad7ec63589e74972"
+
+
+def test_vendored_scrubber_is_the_pinned_file():
+    digest = hashlib.sha256((ROOT / "api/vendor/scrubber.py").read_bytes()).hexdigest()
+    assert digest == SCRUBBER_SHA256, "scrubber.py drifted from the pinned MS4CC copy"
+
+
+@pytest.mark.parametrize("case", FIXTURES["secret"], ids=lambda c: c["name"])
+def test_secret_shapes_are_redacted(case):
+    assert case["leak"] not in redact_preview(case["input"])
+
+
+@pytest.mark.parametrize("case", FIXTURES["safe"], ids=lambda c: c["name"])
+def test_ordinary_output_survives(case):
+    assert redact_preview(case["input"]) == case["input"]
+
+
+ADVERSARIAL = [
+    "eyJ" * 21000,
+    "A" * 64000,
+    "a1/" * 20000,
+    "KEY=" * 16000,
+    "-----BEGIN RSA PRIVATE KEY-----\n" * 2000,
+    ("Q" * 64 + "\n") * 900,
+    ("Q" * 64 + "\n") * 900 + "-----END RSA PRIVATE KEY-----",
+    "-----END RSA PRIVATE KEY-----\n" * 2000,
+    "x-" * 30000 + ":",
+    "_password=" * 6000,
+    "authorization: " * 4000,
+    "curl -u a:" * 6000,
+    ("ab\n") * 20000,
+    # Round 2: many distinct key=value secrets, which made the vendored
+    # scrubber re-scan the text once per value (2.9 s at 64 KB), and the new rules.
+    "".join(f"DB_PASS={i:012x}{i * 7919:08x}\n" for i in range(2600)),
+    " ".join(f"A_PASS={i:06x}" for i in range(4600)),
+    "machine x " * 6000,
+    "password " * 7000,
+    ":1:" * 20000,
+    "?sig=" * 12000,
+    "redis-cli -a " * 4500,
+    "curl --user " * 5000,
+    "mysql -p'" * 7000,
+    "token: " * 9000,
+    ("  k: v\n" * 8000) + "kind: Secret\ndata:\n",
+    "kind: Secret\ndata:\n" + ("  k: " + "v" * 60 + "\n") * 900,
+    "Ab1" * 21000,
+    # Round 3 rules.
+    "htpasswd -b " * 5000,
+    "openssl -passout pass:" * 2800,
+    "openssl -k " * 5800,
+    "echo 'x' | " * 5800,
+    '{"password": "' * 4500,
+    "PrivateKey = " * 5000,
+    "kind: Secret\ndata:\n" + "  .x: |\n" * 8000,
+    "kind: Secret\n---\n" * 4000,
+    "=" + "Ab1/" * 16000,
+    "password=" * 7200,
+    "\r\n" * 30000,
+]
+
+
+@pytest.mark.parametrize("text", ADVERSARIAL, ids=lambda t: repr(t[:12]))
+def test_no_rule_is_slow_on_64kb(text):
+    """Linear, measured on this machine: 64 KB may take at most 8x as long
+    as its first 16 KB (linear is 4x; quadratic is 16x), plus an absolute
+    ceiling for anything pathological. A fixed limit failed on the slower CI
+    runner (0.59 s for a linear 0.38 s locally)."""
+
+    def best(s: str) -> float:
+        times = []
+        for _ in range(3):
+            t = time.perf_counter()
+            redact_preview(s)
+            times.append(time.perf_counter() - t)
+        return min(times)
+
+    big = best(text)
+    small = max(best(text[: len(text) // 4]), 0.005)
+    assert big / small <= 8, (round(big, 3), round(small, 3))
+    assert big < 3.0
+
+
+def test_a_secret_found_in_one_chunk_is_redacted_in_another():
+    """The scrubber runs per chunk to stay linear; a value it found by its key
+    (password=...) is still removed where it repeats bare, chunks later."""
+    from api import fleet_redact
+
+    value = "Zq7Wx3Vb9Nm2Lk5Jh8"
+    text = f"password={value}\n" + "ordinary output line\n" * 400 + f"echo {value}\n"
+    assert len(text) > 4 * fleet_redact._CHUNK
+    assert value not in redact_preview(text)
+
+
+# Round 3 (security review at 0dd221c): context split across a chunk cut.
+SEAM_CASES = [
+    ("python dict", "{'password': 'Zq7Wx3Vb9Nm2Lk5'}", "Zq7Wx3Vb9Nm2Lk5"),
+    ("cli flag", "--password Zq7Wx3Vb9Nm2Lk5 ", "Zq7Wx3Vb9Nm2Lk5"),
+    ("url userinfo", "\"postgres://app:Zq7Wx3Vb9Nm2Lk5@db.local/x\"", "Zq7Wx3Vb9Nm2Lk5"),
+]
+
+
+@pytest.mark.parametrize("name,secret,leak", SEAM_CASES, ids=[c[0] for c in SEAM_CASES])
+def test_a_secret_across_a_chunk_cut_is_still_redacted(name, secret, leak):
+    from api import fleet_redact
+
+    words = "lorem ipsum dolor sit amet " * 200
+    minified = "a" * 3000
+    for filler in (words, minified):
+        for at in range(fleet_redact._CHUNK - 40, fleet_redact._CHUNK + 8):
+            text = filler[:at] + secret + filler[:600]
+            assert leak not in redact_preview(text), (name, at, filler[:5])
+
+
+def test_a_json_escaped_private_key_is_redacted_whole():
+    body = "\\n".join(("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" + "ab/cd+ef" * 4)[:64] for _ in range(26))
+    sa = ('{"type": "service_account", "private_key": "-----BEGIN PRIVATE KEY-----\\n'
+          + body + '\\n-----END PRIVATE KEY-----\\n", "client_email": "x@y"}')
+    for pad in (0, 300, 700, 1000):
+        out = redact_preview("z " * pad + sa)
+        assert "MIIEvQIBADANBgkq" not in out and "ab/cd+ef" not in out, pad
+
+
+def test_found_values_are_removed_everywhere_not_just_the_first_32():
+    head = "\n".join(f"DB{i}_PASSWORD=val{i}xq{i * 37}" for i in range(40))
+    text = head + "\n" + "filler line\n" * 300 + " ".join(f"val{i}xq{i * 37}" for i in range(40))
+    out = redact_preview(text)
+    assert not [i for i in range(40) if f"val{i}xq{i * 37}" in out]
+
+
+def test_pem_pass_takes_whole_blocks_and_stays_linear():
+    """The whole-text pass that runs before chunking (a key block is longer
+    than a chunk): BEGIN to END when there is one, else BEGIN and the key
+    material after it, raw or JSON-escaped."""
+    from api.fleet_redact import _pem_blocks
+
+    body = "\\n".join(["QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD"] * 40)
+    for block in (f"-----BEGIN PRIVATE KEY-----\\n{body}\\n-----END PRIVATE KEY-----",
+                  f"-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n{body}\n-----END RSA PRIVATE KEY-----",
+                  f"-----BEGIN EC PRIVATE KEY-----\\n{body}"):
+        out = _pem_blocks('{"k": "' + block + '", "next": "kept"}')
+        assert "QUJD" not in out and "ENCRYPTED" not in out and '"next": "kept"' in out, out[:80]
+    for text in ("-----BEGIN PRIVATE KEY-----" * 2400, "-----END PRIVATE KEY-----" * 2600,
+                 ("-----BEGIN PRIVATE KEY-----x-----END PRIVATE KEY-----") * 1200):
+        t = time.perf_counter()
+        _pem_blocks(text)
+        assert time.perf_counter() - t < 0.2
+
+
+def test_a_configmap_beside_a_secret_keeps_its_values():
+    text = ("apiVersion: v1\nkind: ConfigMap\ndata:\n  app.conf: listen 8080\n---\n"
+            "apiVersion: v1\nkind: Secret\ndata:\n  app.conf: c2VjcmV0dmFsdWU=\n")
+    out = redact_preview(text)
+    assert "listen 8080" in out and "c2VjcmV0dmFsdWU" not in out
+
+
+def test_a_punctuated_secret_is_removed_in_later_chunks_too():
+    """Values with punctuation take the per-value path in _propagate."""
+    value = "Zq7-Wx3.Vb9!Nm2Lk"
+    text = f"password={value}\n" + "ordinary output line\n" * 400 + f"echo {value} done\n"
+    assert value not in redact_preview(text)
+
+
+@pytest.mark.parametrize(
+    "case", [c for c in FIXTURES["secret"] if "\n" not in c["input"]], ids=lambda c: c["name"])
+def test_every_one_line_fixture_survives_a_hard_cut_through_it(case):
+    """Plumb's round-4 seam test: each one-line fixture in whitespace-free
+    text, with the 1 KB hard cut at its start, middle and end."""
+    from api import fleet_redact
+
+    s = case["input"]
+    # every offset (round 6: three points missed a cut 16 characters in)
+    for k in range(1, len(s), 1 if len(s) <= 160 else 3):
+        text = "," * (fleet_redact._CHUNK - k) + s + "," * 1200
+        assert case["leak"] not in redact_preview(text), (case["name"], k)
+
+
+KEY_LINES = [("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" + f"{i:02d}" + "ab/cd+efGhIjKlMnOpQrStUvWx")[:64]
+             for i in range(26)]
+
+
+@pytest.mark.parametrize("n", [9, 26])
+@pytest.mark.parametrize("form", ["arrow", "cat-n", "json-escaped", "raw"])
+def test_a_truncated_private_key_is_redacted_in_every_tool_format(form, n):
+    """Round 4: a key with no END line, as a Read tool shows it ("N→"),
+    `cat -n` shows it, JSON-escaped, or raw; 9 lines fit in a chunk, 26 don't."""
+    lines = KEY_LINES[:n]
+    if form == "arrow":
+        body = "\n".join(f"{i + 2:6d}\u2192{x}" for i, x in enumerate(lines))
+        text = f"     1\u2192-----BEGIN PRIVATE KEY-----\n{body}\n"
+    elif form == "cat-n":
+        body = "\n".join(f"{i + 2:6d}\t{x}" for i, x in enumerate(lines))
+        text = f"     1\t-----BEGIN PRIVATE KEY-----\n{body}\n"
+    elif form == "json-escaped":
+        text = '{"k": "-----BEGIN PRIVATE KEY-----\\n' + "\\n".join(lines) + '"}'
+    else:
+        text = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n"
+    out = redact_preview(text)
+    assert not [x for x in lines if x[8:40] in out], form
+
+
+def test_prose_after_a_key_with_no_end_is_kept():
+    out = redact_preview("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n"
+                         "Now I will run the test suite\nAll 42 tests passed\n")
+    assert "MIIEvQIB" not in out and "Now I will run the test suite" in out and "42 tests" in out
+
+
+def test_minified_json_is_cut_after_a_delimiter_not_inside_a_value():
+    from api.fleet_redact import _CHUNK, _chunks
+
+    text = '{"a":"' + "x" * 700 + '","access_token":"' + "AbC1" * 40 + '","b":"' + "y" * 900 + '"}'
+    pieces = _chunks(text)
+    assert "".join(pieces) == text
+    assert all(len(p) <= _CHUNK for p in pieces)
+    assert pieces[0][-1] in "\"'<>`\\"
+
+
+def test_a_window_edge_does_not_split_a_token():
+    """Round 4: a seam window starting mid-token made the scrubber treat the
+    token's tail as standalone, so the whole value no longer propagated."""
+    value = "40qk27xxgljt6je59crma10r-Fk178bgi"
+    for pad in range(0, 1100, 37):
+        text = ("lorem ipsum dolor sit amet " * 60)[:pad] + f"\npassword: {value}\n" \
+            + "filler words here " * 150 + f"echo {value}\n" + "more filler " * 50
+        assert value[:8] not in redact_preview(text), pad
+
+
+def test_snap_moves_window_edges_out_to_a_boundary():
+    from api.fleet_redact import _snap
+
+    text = "alpha beta40qk27xxgljt6je59 gamma"
+    lo, hi = _snap(text, text.index("40qk") + 3, text.index("gamma") + 2)
+    assert text[lo:hi] == "beta40qk27xxgljt6je59 gamma"
+    assert _snap("x" * 300, 150, 160) == (150, 160)  # no boundary within 64: unchanged
+
+
+@pytest.mark.parametrize("case", [c for c in FIXTURES["secret"] if "\n" in c["input"]],
+                         ids=lambda c: c["name"])
+def test_every_multi_line_fixture_with_windows_line_endings(case):
+    """Plumb, round 3: `$` doesn't match before \\r, so CRLF text got past the
+    line-anchored rules. Both the bare redactor and the preview path."""
+    from api.fleet import _preview
+
+    crlf = case["input"].replace("\n", "\r\n")
+    assert case["leak"] not in redact_preview(crlf)
+    assert case["leak"] not in (_preview(65536)(crlf) or "")
+    assert case["leak"] not in redact_preview(case["input"].replace("\n", "\r"))
+
+
+@pytest.mark.parametrize("indent", [0, 16, 24, 40])
+@pytest.mark.parametrize("form", ["raw", "cat-n", "arrow"])
+def test_a_deeply_indented_truncated_key_is_redacted(form, indent):
+    """Round 5: separators count indentation, so a key nested 16+ deep (a
+    YAML block scalar) leaked whole when they were capped at 20."""
+    pad = " " * indent
+    if form == "raw":
+        body = "\n".join(pad + x for x in KEY_LINES[:12])
+    elif form == "cat-n":
+        body = "\n".join(f"{i + 2:6d}\t{pad}{x}" for i, x in enumerate(KEY_LINES[:12]))
+    else:
+        body = "\n".join(f"{i + 2:6d}→{pad}{x}" for i, x in enumerate(KEY_LINES[:12]))
+    text = f"{pad}-----BEGIN PRIVATE KEY-----\n\n\n{body}\n"
+    out = redact_preview(text)
+    assert not [x for x in KEY_LINES[:12] if x[8:40] in out], (form, indent)
+
+
+def test_a_fragment_after_a_marker_is_redacted():
+    from api.fleet_redact import _remnants
+
+    assert _remnants("[REDACTED-HIGH-ENTROPY]Zx9Yw8Vu7Ts6 rest") == \
+        "[REDACTED-HIGH-ENTROPY][REDACTED-SECRET] rest"
+    assert _remnants("password=[REDACTED-SECRET] next") == "password=[REDACTED-SECRET] next"
+
+
+def _repeat_value(case):
+    """The secret as a later bare repeat would carry it (echo $TOKEN, a second
+    .env line): the whole token around the fixture's leak; a flag's value
+    without the flag; a multi-word value as the rest of its line."""
+    inp, leak = case["input"], case["leak"]
+    if " " in leak:
+        line = next(x for x in inp.split("\n") if leak in x)
+        return line.split(":", 1)[-1].split("=", 1)[-1].strip()
+    delim = " \t\n\"',{}()[]<>\\|;"
+    i = inp.find(leak)
+    s, e = i, i + len(leak)
+    while s > 0 and inp[s - 1] not in delim:
+        s -= 1
+    while e < len(inp) and inp[e] not in delim:
+        e += 1
+    value = inp[s:e]
+    return value[2:] if value.startswith("-p") and len(value) > 8 else value
+
+
+@pytest.mark.parametrize("case", FIXTURES["secret"], ids=lambda c: c["name"])
+def test_a_bare_repeat_of_a_redacted_secret_is_redacted_too(case):
+    """Hearth's blocker (round 5, from Plumb's test): once a value is found by
+    its context, a later bare repeat of it goes too. Values under 6
+    characters or plain lowercase words aren't propagated (the scrubber's own
+    rule), so those fixtures are skipped."""
+    from api.vendor.scrubber import _propagatable
+
+    value = _repeat_value(case)
+    if len(value) < 6 or not _propagatable(value):
+        pytest.skip(f"not propagated by design: {value!r}")
+    out = redact_preview(case["input"] + "\nlater: " + value)
+    assert case["leak"] not in out, value
+
+
+@pytest.mark.parametrize("fmt", ["awk", "nl", "short last line"])
+def test_a_truncated_key_with_awk_or_nl_numbers(fmt):
+    """Plumb, round 4: line numbers followed by a space (awk NR, nl -s' ')
+    and a last line under 20 characters."""
+    lines = KEY_LINES[:6] + (["Ab12cD"] if fmt == "short last line" else [])
+    if fmt == "awk":
+        body = "\n".join(f"{i + 2} {x}" for i, x in enumerate(lines))
+    elif fmt == "nl":
+        body = "\n".join(f"{i + 2:6d} {x}" for i, x in enumerate(lines))
+    else:
+        body = "\n".join(lines)
+    out = redact_preview("-----BEGIN PRIVATE KEY-----\n" + body + "\nDone now\n")
+    assert not [x for x in lines if x[:8] in out] and "Done now" in out
+
+
+def test_a_repeat_without_padding_or_its_cookie_name_is_redacted():
+    out = redact_preview('kind: Secret\ndata:\n  k: c2VjcmV0dmFsdWU=\nlater c2VjcmV0dmFsdWU here\n'
+                         "Cookie: sid=AbC123xyz987; theme=dark\nthen AbC123xyz987 again")
+    assert "c2VjcmV0dmFsdWU" not in out and "AbC123xyz987" not in out
+
+
+def test_a_later_data_object_in_the_other_quoting_is_still_redacted():
+    """Final pass: the pair-scan fallback redacted the rest of the line in one
+    quoting style, so a later "data" object in the other style was skipped."""
+    for v in ('3', 'null'):
+        text = ('{"out": "{\\"data\\": {\\"count\\": ' + v + '}}", "kind": "Secret", '
+                '"data": {"pw": "c2VjcmV0MTIz"}}')
+        assert "c2VjcmV0MTIz" not in redact_preview(text), v

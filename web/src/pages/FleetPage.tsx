@@ -1,6 +1,21 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ago, shownState, useFleet, type FleetCard, type FleetState, type StaleRules } from '../lib/fleet'
+import {
+  duration,
+  elapsed,
+  useAgentsMeta,
+  useCallDetail,
+  subagentTree,
+  useMessageDetail,
+  useTimeline,
+  type AgentFilter,
+  type AgentPanelMeta,
+  type CallItem,
+  type MessageItem,
+  type SubagentNode,
+  type TimelineItem,
+} from '../lib/fleetActivity'
 
 /**
  * Fleet (synapse#31, Phase 0): a read-only board of every reporting agent
@@ -95,7 +110,7 @@ function DmLink({ handle, dm }: { handle: string; dm: string | undefined }) {
   )
 }
 
-function SessionCard({
+function StatusHeader({
   c,
   now,
   dm,
@@ -107,30 +122,24 @@ function SessionCard({
   rules: StaleRules
 }) {
   const state = shownState(c, now, rules)
-  const where = [c.machine, c.harness].filter(Boolean).join(' · ')
+  const where = [c.machine, c.harness, c.cwd_name].filter(Boolean).join(' · ')
   return (
-    <article
-      className="flex min-w-0 flex-col gap-3 p-4"
-      style={{
-        background: 'var(--bg-card)',
-        border: `1px solid ${state === 'needs_you' ? 'var(--accent)' : 'var(--border-soft)'}`,
-        borderRadius: 'var(--radius-card)',
-      }}
-      data-testid="fleet-card"
-      data-session={c.session_id}
-    >
-      <header className="flex items-start justify-between gap-3">
+    <header className="flex flex-col gap-3" data-testid="fleet-card" data-session={c.session_id}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="truncate font-mono text-sm" style={{ color: 'var(--text-strong)' }}>
-            {c.cwd_name ?? c.session_id.slice(0, 8)}
-          </p>
+          <h2 className="truncate font-mono text-sm" style={{ color: 'var(--text-strong)' }}>
+            @{c.handle}
+            <span style={{ color: 'var(--muted)' }}> · {c.display_name}</span>
+          </h2>
           <p className="truncate font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
             {where || 'unknown machine'}
           </p>
         </div>
-        <StateChip state={state} />
-      </header>
-
+        <div className="flex items-center gap-3">
+          <DmLink handle={c.handle} dm={dm} />
+          <StateChip state={state} />
+        </div>
+      </div>
       {state === 'needs_you' && (
         <p className="font-mono text-xs" style={{ color: 'var(--accent-text)' }}>
           {needsLabel(c)} · since {ago(c.waiting_since, now)}
@@ -142,54 +151,414 @@ function SessionCard({
           you since {ago(c.waiting_since, now)}
         </p>
       )}
-
-      <ContextBar pct={c.context_pct} />
-
-      <dl className="grid grid-cols-2 gap-x-4 gap-y-1 font-mono text-[11px]">
-        <dt style={{ color: 'var(--muted)' }}>model</dt>
-        <dd className="truncate text-right" style={{ color: 'var(--text-strong)' }}>{c.model ?? '—'}</dd>
-        <dt style={{ color: 'var(--muted)' }}>cost</dt>
-        <dd className="text-right" style={{ color: 'var(--text-strong)' }}>{money(c.cost_usd)}</dd>
-        <dt style={{ color: 'var(--muted)' }}>last tool</dt>
-        <dd className="truncate text-right" style={{ color: 'var(--text-strong)' }}>{c.last_tool ?? '—'}</dd>
-        <dt style={{ color: 'var(--muted)' }}>subagents</dt>
-        <dd className="text-right" style={{ color: 'var(--text-strong)' }}>{c.subagents_open}</dd>
-        {c.permission_mode && (
-          <>
-            <dt style={{ color: 'var(--muted)' }}>mode</dt>
-            <dd className="truncate text-right" style={{ color: 'var(--text-strong)' }}>{c.permission_mode}</dd>
-          </>
-        )}
-        <dt style={{ color: 'var(--muted)' }}>last seen</dt>
-        <dd className="text-right" style={{ color: 'var(--text-strong)' }}>{ago(c.last_event_at, now)}</dd>
-      </dl>
-
+      <div className="grid grid-cols-2 gap-x-6 gap-y-1 font-mono text-[11px] sm:grid-cols-4">
+        <div className="col-span-2 sm:col-span-4">
+          <ContextBar pct={c.context_pct} />
+        </div>
+        <span style={{ color: 'var(--muted)' }}>
+          model <span style={{ color: 'var(--text-strong)' }}>{c.model ?? '—'}</span>
+        </span>
+        <span style={{ color: 'var(--muted)' }}>
+          cost <span style={{ color: 'var(--text-strong)' }}>{money(c.cost_usd)}</span>
+        </span>
+        <span style={{ color: 'var(--muted)' }}>
+          mode <span style={{ color: 'var(--text-strong)' }}>{c.permission_mode ?? '—'}</span>
+        </span>
+        <span style={{ color: 'var(--muted)' }}>
+          seen <span style={{ color: 'var(--text-strong)' }}>{ago(c.last_event_at, now)}</span>
+        </span>
+      </div>
       {c.open_tasks.length > 0 && (
         <ul className="flex flex-col gap-0.5 font-mono text-[11px]" style={{ color: 'var(--text)' }}>
           {c.open_tasks.slice(-3).map((t) => (
             <li key={t.task_id} className="truncate">▸ {t.subject ?? t.task_id}</li>
           ))}
           {c.open_tasks.length > 3 && (
-            <li style={{ color: 'var(--muted)' }}>+{c.open_tasks.length - 3} more</li>
+            <li style={{ color: 'var(--muted)' }}>+{c.open_tasks.length - 3} more tasks</li>
           )}
         </ul>
       )}
+    </header>
+  )
+}
 
-      <footer className="flex items-center justify-between gap-2 pt-1" style={{ borderTop: '1px solid var(--border-soft)' }}>
-        <DmLink handle={c.handle} dm={dm} />
-        <span className="font-mono text-[10px]" style={{ color: 'var(--muted)' }} title={c.session_id}>
-          {c.session_id.slice(0, 8)}
+const pre: React.CSSProperties = {
+  background: 'var(--bg)',
+  border: '1px solid var(--border-soft)',
+  borderRadius: 'var(--radius-input)',
+  color: 'var(--text-strong)',
+  maxHeight: '22rem',
+  overflow: 'auto',
+  whiteSpace: 'pre-wrap',
+  wordBreak: 'break-word',
+}
+
+function CallBody({ item, via }: { item: CallItem; via: 'click' | 'follow' }) {
+  const detail = useCallDetail(item.id, item.finished_at, true, via)
+  if (detail.isLoading) return <p className="font-mono text-[11px]" style={{ color: 'var(--muted)' }}>loading…</p>
+  if (detail.isError)
+    return (
+      <p className="font-mono text-[11px]" style={{ color: 'var(--error)' }}>
+        {(detail.error as Error).message}
+      </p>
+    )
+  const d = detail.data
+  if (!d) return null
+  return (
+    <div className="flex flex-col gap-2" data-testid="call-detail">
+      <p className="font-mono text-[10px] uppercase tracking-[0.16em]" style={{ color: 'var(--muted)' }}>
+        input{d.input_truncated ? ' · truncated' : ''}
+      </p>
+      <pre className="p-2 font-mono text-[11px]" style={pre}>{d.input ?? '—'}</pre>
+      {d.error && (
+        <>
+          <p className="font-mono text-[10px] uppercase tracking-[0.16em]" style={{ color: 'var(--error)' }}>
+            failure
+          </p>
+          <pre className="p-2 font-mono text-[11px]" style={{ ...pre, color: 'var(--error)' }}>{d.error}</pre>
+        </>
+      )}
+      <p className="font-mono text-[10px] uppercase tracking-[0.16em]" style={{ color: 'var(--muted)' }}>
+        output{d.output_truncated ? ' · truncated' : ''}
+      </p>
+      <pre className="p-2 font-mono text-[11px]" style={pre}>
+        {d.output ?? (d.status === 'running' ? 'still running…' : '—')}
+      </pre>
+    </div>
+  )
+}
+
+function MessageBody({ item }: { item: MessageItem }) {
+  const detail = useMessageDetail(item.id, true)
+  if (detail.isError)
+    return (
+      <p className="font-mono text-[11px]" style={{ color: 'var(--error)' }}>
+        {(detail.error as Error).message}
+      </p>
+    )
+  return (
+    <pre className="p-2 font-mono text-[11px]" style={pre}>
+      {detail.data?.text ?? 'loading…'}
+    </pre>
+  )
+}
+
+/** A per-second clock for a running call, so its elapsed time moves. */
+function useSecondTick(active: boolean): number {
+  const [t, setT] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active) return
+    const id = setInterval(() => setT(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [active])
+  return t
+}
+
+function StatusBadge({ item, skew }: { item: CallItem; skew: number }) {
+  const tick = useSecondTick(item.status === 'running')
+  if (item.status === 'running')
+    return (
+      <span className="font-mono text-[10px]" style={{ color: 'var(--accent-text)' }}>
+        <span className="fleet-spin" aria-hidden>◐</span> {elapsed(item.started_at, tick + skew)}
+      </span>
+    )
+  return (
+    <span
+      className="font-mono text-[10px]"
+      style={{ color: item.status === 'ok' ? 'var(--success)' : 'var(--error)' }}
+    >
+      {item.status === 'ok' ? '✓' : '✗'} {duration(item.duration_ms)}
+    </span>
+  )
+}
+
+function TimelineRow({
+  item,
+  open,
+  followed,
+  onToggle,
+  now,
+  skew,
+  who,
+  showWho,
+}: {
+  item: TimelineItem
+  open: boolean
+  followed: boolean
+  onToggle: () => void
+  now: number
+  skew: number
+  who: string
+  showWho: boolean
+}) {
+  const canOpen = item.kind === 'call' || item.long
+  return (
+    <li
+      className="flex flex-col gap-2 px-3 py-2"
+      style={{ borderTop: '1px solid var(--border-soft)' }}
+      data-testid="timeline-row"
+      data-kind={item.kind}
+    >
+      <button
+        type="button"
+        onClick={canOpen ? onToggle : undefined}
+        aria-expanded={canOpen ? open : undefined}
+        className="flex w-full min-w-0 items-baseline gap-3 text-left"
+        style={{ cursor: canOpen ? 'pointer' : 'default' }}
+      >
+        <span className="w-14 shrink-0 font-mono text-[10px]" style={{ color: 'var(--muted)' }}>
+          {ago(item.at, now).replace(' ago', '')}
         </span>
-      </footer>
+        {item.kind === 'call' ? (
+          <>
+            {showWho && (
+              <span className="hidden shrink-0 font-mono text-[10px] sm:inline" style={{ color: 'var(--muted)' }}>
+                {who}
+              </span>
+            )}
+            <span className="shrink-0 font-mono text-[11px]" style={{ color: 'var(--accent-text)' }}>
+              {item.tool_name ?? 'tool'}
+            </span>
+            <span className="min-w-0 flex-1 truncate font-mono text-[11px]" style={{ color: 'var(--text-strong)' }}>
+              {item.input_head ?? ''}
+            </span>
+            {item.error_line && item.status === 'error' && (
+              <span className="hidden max-w-[12rem] truncate font-mono text-[10px] md:inline" style={{ color: 'var(--error)' }}>
+                {item.error_line}
+              </span>
+            )}
+            <StatusBadge item={item} skew={skew} />
+          </>
+        ) : (
+          <span className="min-w-0 flex-1 font-mono text-[11px]" style={{ color: 'var(--text)' }}>
+            <span style={{ color: 'var(--muted)' }}>{who} says </span>
+            {open ? '' : item.text_head}
+          </span>
+        )}
+      </button>
+      {open && item.kind === 'call' && <CallBody item={item} via={followed ? 'follow' : 'click'} />}
+      {open && item.kind === 'message' && <MessageBody item={item} />}
+    </li>
+  )
+}
+
+function Activity({
+  card,
+  subagents,
+  now,
+  skew,
+}: {
+  card: FleetCard
+  subagents: SubagentNode[]
+  now: number
+  skew: number
+}) {
+  const [filter, setFilter] = useState<AgentFilter>('all')
+  const [follow, setFollow] = useState(true)
+  const [opened, setOpened] = useState<Set<string>>(() => new Set())
+  const timeline = useTimeline(card.handle, card.session_id, card.id, filter, true)
+  const items = timeline.data ?? []
+  // Follow mode keeps the newest call open, so you watch it run and finish,
+  // and scrolls the list back to the newest entry when one arrives.
+  const followId = follow ? items.find((i) => i.kind === 'call')?.id : undefined
+  const listRef = useRef<HTMLUListElement>(null)
+  const newest = items[0]?.id
+  useEffect(() => {
+    if (follow && listRef.current) listRef.current.scrollTop = 0
+  }, [follow, newest])
+  const names = new Map(subagents.map((s) => [s.agent_id, s.agent_type ?? 'subagent']))
+  const toggle = (id: string) =>
+    setOpened((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+
+  const node = (
+    key: AgentFilter,
+    label: string,
+    sub: string | null,
+    running: boolean | null,
+    depth = 0,
+  ) => (
+    <li key={key} style={{ paddingLeft: depth ? `${Math.min(depth, 6) * 0.75}rem` : undefined }}>
+      <button
+        type="button"
+        onClick={() => setFilter(key)}
+        aria-pressed={filter === key}
+        className="flex w-full min-w-0 flex-col rounded-md px-2 py-1 text-left"
+        style={{
+          background: filter === key ? 'var(--accent-soft)' : 'transparent',
+          borderLeft: depth ? '1px solid var(--border-soft)' : undefined,
+        }}
+      >
+        <span className="flex items-center gap-2 font-mono text-[11px]" style={{ color: 'var(--text-strong)' }}>
+          {running !== null && (
+            <span
+              className="h-1.5 w-1.5 shrink-0 rounded-full"
+              style={{ background: running ? 'var(--success)' : 'var(--muted)' }}
+              aria-label={running ? 'running' : 'stopped'}
+            />
+          )}
+          <span className="truncate">{label}</span>
+        </span>
+        {sub && (
+          <span className="truncate font-mono text-[10px]" style={{ color: 'var(--muted)' }}>{sub}</span>
+        )}
+      </button>
+    </li>
+  )
+
+  return (
+    <div className="flex flex-col gap-3 md:flex-row">
+      <nav className="shrink-0 md:w-56" aria-label="Agents in this session" data-testid="agent-tree">
+        <ul className="flex flex-col gap-0.5">
+          {node('all', 'everything', null, null)}
+          {node('main', `@${card.handle}`, 'main agent', null)}
+          {subagentTree(subagents).map(({ sub: s, depth }) =>
+            node(s.agent_id, s.agent_type ?? 'subagent', s.description, s.running, depth + 1),
+          )}
+        </ul>
+      </nav>
+      <div
+        className="min-w-0 flex-1"
+        style={{ border: '1px solid var(--border-soft)', borderRadius: 'var(--radius-card)' }}
+      >
+        <div className="flex items-center justify-between gap-3 px-3 py-2">
+          <p className="font-mono text-[10px] uppercase tracking-[0.2em]" style={{ color: 'var(--muted)' }}>
+            Activity · newest first
+          </p>
+          <label className="flex items-center gap-2 font-mono text-[11px]" style={{ color: 'var(--text)' }}>
+            <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />
+            follow
+          </label>
+        </div>
+        {timeline.isLoading && (
+          <p className="px-3 pb-3 font-mono text-[11px]" style={{ color: 'var(--muted)' }}>loading…</p>
+        )}
+        {timeline.data && items.length === 0 && (
+          <p className="px-3 pb-3 font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
+            Nothing yet. Calls and replies show here as they happen.
+          </p>
+        )}
+        <ul ref={listRef} className="flex max-h-[32rem] flex-col overflow-y-auto" data-testid="timeline">
+          {items.map((item) => (
+            <TimelineRow
+              key={item.id}
+              item={item}
+              now={now}
+              skew={skew}
+              followed={item.id === followId}
+              open={opened.has(item.id) || item.id === followId}
+              onToggle={() => {
+                // Closing the row follow opened turns follow off and closes it.
+                if (item.id === followId) setFollow(false)
+                else toggle(item.id)
+              }}
+              who={item.agent_id ? (names.get(item.agent_id) ?? 'subagent') : `@${card.handle}`}
+              showWho={filter === 'all'}
+            />
+          ))}
+        </ul>
+      </div>
+    </div>
+  )
+}
+
+function AgentPanel({
+  cards,
+  meta,
+  activity,
+  now,
+  skew,
+  rules,
+  dm,
+}: {
+  cards: FleetCard[]
+  meta: AgentPanelMeta | undefined
+  activity: boolean
+  now: number
+  skew: number
+  rules: StaleRules
+  dm: string | undefined
+}) {
+  // The agent's current session: the newest live one, else the newest.
+  const live = cards.filter((c) => !['ended', 'stale'].includes(shownState(c, now, rules)))
+  const current = live[0] ?? cards[0]
+  const previous = cards.filter((c) => c.id !== current.id)
+  // A viewer can look back at a previous session's activity in this panel.
+  const [viewing, setViewing] = useState<string | null>(null)
+  const shown = previous.find((c) => c.id === viewing) ?? current
+  const subagents =
+    meta && meta.current.session_id === shown.session_id ? (meta.subagents ?? []) : []
+  return (
+    <article
+      className="flex min-w-0 flex-col gap-4 p-4"
+      style={{
+        background: 'var(--bg-card)',
+        border: `1px solid ${shownState(current, now, rules) === 'needs_you' ? 'var(--accent)' : 'var(--border-soft)'}`,
+        borderRadius: 'var(--radius-card)',
+      }}
+      data-testid="agent-panel"
+      data-handle={current.handle}
+    >
+      <StatusHeader c={current} now={now} dm={dm} rules={rules} />
+      {activity ? (
+        <>
+          {shown.id !== current.id && (
+            <p className="flex flex-wrap items-baseline gap-2 font-mono text-[11px]" style={{ color: 'var(--accent-text)' }}>
+              showing a previous session ({shown.cwd_name ?? shown.session_id.slice(0, 8)})
+              <button type="button" className="underline" onClick={() => setViewing(null)}>
+                back to current
+              </button>
+            </p>
+          )}
+          <Activity key={shown.id} card={shown} subagents={subagents} now={now} skew={skew} />
+        </>
+      ) : (
+        <p className="font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
+          Tool calls and replies are visible to fleet viewers only.
+        </p>
+      )}
+      {previous.length > 0 && (
+        <details>
+          <summary className="cursor-pointer font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
+            previous sessions · {previous.length}
+          </summary>
+          <ul className="mt-2 flex flex-col gap-1">
+            {previous.map((c) => (
+              <li key={c.id} className="flex flex-wrap items-baseline gap-x-3 font-mono text-[11px]">
+                <StateChip state={shownState(c, now, rules)} />
+                <span style={{ color: 'var(--text-strong)' }}>{c.cwd_name ?? c.session_id.slice(0, 8)}</span>
+                <span style={{ color: 'var(--muted)' }}>{c.machine ?? ''} · last seen {ago(c.last_event_at, now)}</span>
+                {activity && (
+                  <button
+                    type="button"
+                    className="underline"
+                    style={{ color: 'var(--accent-text)' }}
+                    onClick={() => setViewing(c.id)}
+                  >
+                    view activity
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
     </article>
   )
 }
 
 export function FleetPage() {
-  const [includeEnded, setIncludeEnded] = useState(false)
-  const { board, waiting, live, now, rules } = useFleet(includeEnded)
+  // Ended sessions are loaded too: they're each panel's "previous sessions".
+  const { board, waiting, live, now, rules, skew } = useFleet(true)
+  const agentsMeta = useAgentsMeta()
   const sessions = board.data?.sessions ?? []
   const dms = board.data?.dm_slugs ?? {}
+  const activity = agentsMeta.data?.activity ?? false
+  const metaByHandle = new Map((agentsMeta.data?.agents ?? []).map((a) => [a.handle, a]))
 
   const groups = new Map<string, FleetCard[]>()
   for (const c of sessions) {
@@ -213,14 +582,11 @@ export function FleetPage() {
             {live === 'open' ? '● live' : live === 'closed' ? 'offline · polling' : 'connecting…'}
           </span>
         </div>
-        <label className="flex items-center gap-2 font-mono text-xs" style={{ color: 'var(--text)' }}>
-          <input
-            type="checkbox"
-            checked={includeEnded}
-            onChange={(e) => setIncludeEnded(e.target.checked)}
-          />
-          show ended (24 h)
-        </label>
+        {agentsMeta.data?.activity_note && (
+          <p className="font-mono text-xs" style={{ color: 'var(--muted)' }} data-testid="activity-note">
+            {agentsMeta.data.activity_note}
+          </p>
+        )}
       </div>
 
       <div
@@ -271,27 +637,18 @@ export function FleetPage() {
         </p>
       )}
 
-      {handles.map((handle) => {
-        const cards = groups.get(handle) ?? []
-        return (
-          <div key={handle} className="flex flex-col gap-3" data-testid="fleet-group">
-            <div className="flex items-baseline justify-between gap-3" style={{ borderBottom: '1px solid var(--divider)' }}>
-              <h2 className="pb-1 font-mono text-sm" style={{ color: 'var(--text-strong)' }}>
-                @{handle}
-                <span style={{ color: 'var(--muted)' }}> · {cards[0].display_name}</span>
-              </h2>
-              <span className="font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
-                {cards.length} session{cards.length === 1 ? '' : 's'}
-              </span>
-            </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
-              {cards.map((c) => (
-                <SessionCard key={c.id} c={c} now={now} dm={dms[c.handle]} rules={rules} />
-              ))}
-            </div>
-          </div>
-        )
-      })}
+      {handles.map((handle) => (
+        <AgentPanel
+          key={handle}
+          cards={groups.get(handle) ?? []}
+          meta={metaByHandle.get(handle)}
+          activity={activity}
+          now={now}
+          skew={skew}
+          rules={rules}
+          dm={dms[handle]}
+        />
+      ))}
     </section>
   )
 }

@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query'
 import { api } from './api'
 import { parseTimestamp } from './format'
+import { applyActivityFrame, dropActivity, type ActivityFrame, type AgentsMeta } from './fleetActivity'
 import { useSocket, type StreamStatus } from './realtime'
 
 export type FleetState = 'working' | 'idle' | 'needs_you' | 'ended' | 'stale'
@@ -106,7 +107,10 @@ interface FleetSessionEvent {
   session: FleetCard
 }
 
-type FleetStreamEvent = FleetSessionEvent | { type: 'hello'; channel: string }
+type FleetStreamEvent =
+  | FleetSessionEvent
+  | ActivityFrame
+  | { type: 'hello'; channel: string; activity?: boolean }
 
 export function useFleet(includeEnded: boolean): {
   board: UseQueryResult<FleetBoard>
@@ -116,6 +120,8 @@ export function useFleet(includeEnded: boolean): {
   live: StreamStatus
   now: number
   rules: StaleRules
+  /** Server clock minus this browser's clock, in ms. */
+  skew: number
 } {
   const qc = useQueryClient()
   const key = ['fleet', includeEnded ? 'with-ended' : 'live'] as const
@@ -141,6 +147,14 @@ export function useFleet(includeEnded: boolean): {
 
   const onEvent = useCallback(
     (ev: FleetStreamEvent) => {
+      if (ev.type === 'hello') {
+        if (!ev.activity) dropActivity(qc)
+        return
+      }
+      if (ev.type === 'fleet.call' || ev.type === 'fleet.message' || ev.type === 'fleet.subagent') {
+        applyActivityFrame(qc, ev)
+        return
+      }
       if (ev.type !== 'fleet.session') return
       const incoming = ev.session
       const removed = incoming.stored_state === 'ended' && !includeEnded
@@ -156,12 +170,22 @@ export function useFleet(includeEnded: boolean): {
         if (removed) return { ...prev, sessions: rest }
         return { ...prev, sessions: [incoming, ...rest].sort(newestFirst) }
       })
+      // A session the panels don't know yet (a /clear or a restart): reload them.
+      const meta = qc.getQueryData<AgentsMeta>(['fleet', 'agents'])
+      if (meta && !meta.agents.some((a) => a.current.id === incoming.id)) {
+        void qc.invalidateQueries({ queryKey: ['fleet', 'agents'] })
+      }
     },
     // key is derived from includeEnded
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [qc, includeEnded],
   )
   const live = useSocket<FleetStreamEvent>('/v1/fleet/ws', { onEvent })
+  // A final close (1008: the session ended) or giving up: nothing confirms
+  // activity access any more, so what was fetched under it goes.
+  useEffect(() => {
+    if (live === 'closed') dropActivity(qc)
+  }, [live, qc])
 
   const needsYou = useQuery({
     queryKey: ['fleet', 'needs-you'] as const,
@@ -192,7 +216,7 @@ export function useFleet(includeEnded: boolean): {
   const waiting = (needsYou.data ?? [])
     .filter((c) => shownState(c, now, rules) === 'needs_you')
     .sort((a, b) => ms(a.waiting_since) - ms(b.waiting_since))
-  return { board, waiting, live, now, rules }
+  return { board, waiting, live, now, rules, skew }
 }
 
 export function ago(iso: string | null, now: number): string {

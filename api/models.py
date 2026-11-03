@@ -183,6 +183,12 @@ class HumanSession(Base):
     created_at: Mapped[datetime] = _ts_default()
     last_used_at: Mapped[datetime | None] = _ts_nullable()
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # Signed in over TLS (or a direct loopback client). Fleet activity reads
+    # need it as well as a TLS request, so a cookie issued in the clear on the
+    # LAN listener and replayed over https unlocks nothing (synapse#31).
+    created_over_tls: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.false()
+    )
 
 
 class Channel(Base):
@@ -396,7 +402,7 @@ class FleetSession(Base):
     machine: Mapped[str | None] = mapped_column(String(64), nullable=True)
     harness: Mapped[str | None] = mapped_column(String(32), nullable=True)
     cwd_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    model: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     state: Mapped[str] = mapped_column(
         Enum(*FLEET_STATES, name="fleet_state"), nullable=False, default="idle"
     )
@@ -404,12 +410,12 @@ class FleetSession(Base):
     # event (reporters fork per hook, so posts can race) can't roll it back.
     state_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     needs_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    needs_tool: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    needs_tool: Mapped[str | None] = mapped_column(String(128), nullable=True)
     context_pct: Mapped[float | None] = mapped_column(sa.Float, nullable=True)
     cost_usd: Mapped[float | None] = mapped_column(sa.Float, nullable=True)
     rate_5h_pct: Mapped[float | None] = mapped_column(sa.Float, nullable=True)
     permission_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    last_tool: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_tool: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # When the status fields and last_tool were last set, so a late event
     # can't overwrite newer values (the same guard state_at gives the state).
     status_at: Mapped[datetime | None] = _ts_nullable()
@@ -474,6 +480,103 @@ class FleetEvent(Base):
     )
 
 
+class FleetCall(Base):
+    """Fleet activity (synapse#31 scope change): one tool call by an agent or
+    one of its subagents. tool.started and tool.finished both upsert it, in
+    either order (the reporter's hooks race). Kept 72 h."""
+
+    __tablename__ = "fleet_calls"
+
+    id: Mapped[uuid_lib.UUID] = _uuid_pk()
+    account_id: Mapped[uuid_lib.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    session_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    tool_use_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    tool_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    input_preview: Mapped[str | None] = mapped_column(Text, nullable=True)
+    input_truncated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.false()
+    )
+    output_preview: Mapped[str | None] = mapped_column(Text, nullable=True)
+    output_truncated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.false()
+    )
+    ok: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # Text, not VARCHAR: the failure's output, up to 16 KB (Postgres refused
+    # the old String(500) and lost the whole batch; SQLite never checks).
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(sa.Integer, nullable=True)
+    started_at: Mapped[datetime | None] = _ts_nullable()
+    finished_at: Mapped[datetime | None] = _ts_nullable()
+    # Sort and prune key: started_at, or finished_at when the finish came first.
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+    __table_args__ = (
+        UniqueConstraint("account_id", "session_id", "tool_use_id", name="uq_fleet_calls_use"),
+        sa.Index("ix_fleet_calls_session_at", "account_id", "session_id", "at"),
+    )
+
+
+class FleetMessage(Base):
+    """Fleet activity: one of the agent's own text replies (never the human's
+    prompt). Deduplicated by the transcript's message id. Kept 72 h."""
+
+    __tablename__ = "fleet_messages"
+
+    id: Mapped[uuid_lib.UUID] = _uuid_pk()
+    account_id: Mapped[uuid_lib.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    session_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    message_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    truncated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.false()
+    )
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+    __table_args__ = (
+        UniqueConstraint("account_id", "session_id", "message_id", name="uq_fleet_messages_msg"),
+        sa.Index("ix_fleet_messages_session_at", "account_id", "session_id", "at"),
+    )
+
+
+class FleetSubagent(Base):
+    """Fleet activity: a subagent of a session, for the tree. Kept 72 h."""
+
+    __tablename__ = "fleet_subagents"
+
+    id: Mapped[uuid_lib.UUID] = _uuid_pk()
+    account_id: Mapped[uuid_lib.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    session_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    agent_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    description: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    # The tree: which agent launched it, and through which Agent tool call.
+    parent_agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    parent_tool_use_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # Stopped by the turn's end (Hearth's self-healing reset), not by its own
+    # subagent.stopped: a later call from it shows it's still running.
+    stopped_by_turn: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.false()
+    )
+    running: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=sa.true()
+    )
+    started_at: Mapped[datetime | None] = _ts_nullable()
+    stopped_at: Mapped[datetime | None] = _ts_nullable()
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+    __table_args__ = (
+        UniqueConstraint("account_id", "session_id", "agent_id", name="uq_fleet_subagents_agent"),
+    )
+
+
 # Make sure the type checker is happy with the cyclic forward refs above.
 __all__ = [
     "Base",
@@ -490,6 +593,9 @@ __all__ = [
     "AuditLog",
     "FleetSession",
     "FleetEvent",
+    "FleetCall",
+    "FleetMessage",
+    "FleetSubagent",
     "FLEET_STATES",
     "ACCOUNT_KINDS",
     "CHANNEL_KINDS",

@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -14,10 +14,10 @@ from api.auth.dependency import (
 )
 from api.auth.passwords import verify_password
 from api.auth.tokens import generate_token, sha256_hash
+from api.auth.transport import secure_transport
 from api.config import get_settings
 from api.db import get_session
 from api.models import Account, HumanSession
-
 
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
 
@@ -63,6 +63,7 @@ def me(ctx: AuthContext = Depends(get_current_auth)) -> AccountOut:
 @router.post("/login")
 def login(
     body: LoginRequest,
+    request: Request,
     response: Response,
     db: Session = Depends(get_session),
 ) -> dict[str, str]:
@@ -91,6 +92,7 @@ def login(
             account_id=account.id,
             session_hash=sha256_hash(raw_session),
             expires_at=expires,
+            created_over_tls=secure_transport(request),
         )
     )
     db.commit()
@@ -101,9 +103,10 @@ def login(
         max_age=int(SESSION_TTL.total_seconds()),
         httponly=True,
         samesite="lax",
-        # secure=True will be flipped on by the prod overlay via env later;
-        # leaving off in dev (no TLS at Caddy:8080).
-        secure=False,
+        # Secure when the login came over the TLS listener (Hearth, #31), so
+        # that cookie never goes over plain http. The LAN listener (:8080) is
+        # http, and its cookie can't be Secure or the browser drops it.
+        secure=request.url.scheme == "https",
         path="/",
     )
 
