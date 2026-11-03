@@ -1101,3 +1101,29 @@ def test_a_tls_session_over_a_plain_socket_gets_no_activity(app_client, activity
     with plain.websocket_connect("/v1/fleet/ws") as ws:
         assert ws.receive_json()["activity"] is False
     assert plain.get("/v1/fleet/agents").json()["activity"] is False
+
+
+def test_turn_end_closes_calls_that_never_finished(app_client, activity_on):
+    """Plumb (Claude Code 2.1.317): a denied or hook-blocked call fires
+    PreToolUse and no PostToolUse, so it would show running for ever. The
+    turn's end closes it; a real finish arriving later still wins; a call
+    started after the turn ended is left alone."""
+    from api.fleet_activity import NOT_FINISHED
+
+    tok = _agent("fa-unfinished")
+    sid = "s-" + uuid.uuid4().hex
+    t0 = _now() - timedelta(seconds=60)
+    _post(_tls(), tok, [_ev("turn.started", sid, ts=_iso(t0)),
+                        _start(sid, "denied", "rm -rf /", ts=_iso(t0 + timedelta(seconds=1))),
+                        _start(sid, "slow", "sleep 5", ts=_iso(t0 + timedelta(seconds=2))),
+                        # the next turn's call, arriving before this turn's end
+                        _start(sid, "next", "ls", ts=_iso(t0 + timedelta(seconds=4)))])
+    _post(_tls(), tok, [_ev("turn.ended", sid, ts=_iso(t0 + timedelta(seconds=3)))])
+    calls = {c.tool_use_id: c for c in _calls(sid)}
+    for use in ("denied", "slow"):
+        assert calls[use].ok is False and calls[use].error == NOT_FINISHED, use
+        assert calls[use].finished_at is not None
+    assert calls["next"].finished_at is None
+    _post(_tls(), tok, [_finish(sid, "slow", "done", ts=_iso(t0 + timedelta(seconds=6)))])
+    slow = next(c for c in _calls(sid) if c.tool_use_id == "slow")
+    assert slow.ok is True and slow.error is None and slow.output_preview == "done"

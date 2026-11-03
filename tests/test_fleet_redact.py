@@ -161,3 +161,16 @@ def test_a_punctuated_secret_is_removed_in_later_chunks_too():
     value = "Zq7-Wx3.Vb9!Nm2Lk"
     text = f"password={value}\n" + "ordinary output line\n" * 400 + f"echo {value} done\n"
     assert value not in redact_preview(text)
+
+
+@pytest.mark.parametrize(
+    "case", [c for c in FIXTURES["secret"] if "\n" not in c["input"]], ids=lambda c: c["name"])
+def test_every_one_line_fixture_survives_a_hard_cut_through_it(case):
+    """Plumb's round-4 seam test: each one-line fixture in whitespace-free
+    text, with the 1 KB hard cut at its start, middle and end."""
+    from api import fleet_redact
+
+    s = case["input"]
+    for k in (1, len(s) // 2, max(1, len(s) - 8)):
+        text = "," * (fleet_redact._CHUNK - k) + s + "," * 1200
+        assert case["leak"] not in redact_preview(text), (case["name"], k)

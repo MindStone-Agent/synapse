@@ -126,6 +126,10 @@ def record(db: Session, account_id: uuid.UUID, s: FleetSession, ev: CleanEvent) 
         return [row] if row is not None else []
     if t in ("subagent.started", "subagent.stopped") and ev.agent_id:
         return [_subagent(db, account_id, ev, started=t == "subagent.started")]
+    if t == "turn.ended":
+        closed = _close_unfinished(db, account_id, ev)
+    else:
+        closed = []
     if t == "turn.ended" and s.state == "idle" and aware(s.state_at) == ev.ts:
         # The status count reset on this turn's end (Hearth's call on #31);
         # mark the tree's still-running subagents stopped to match.
@@ -139,8 +143,32 @@ def record(db: Session, account_id: uuid.UUID, s: FleetSession, ev: CleanEvent) 
         for sub in running:
             sub.running, sub.stopped_at = False, ev.ts
             sub.stopped_by_turn = True
-        return list(running)
-    return []
+        return closed + list(running)
+    return closed
+
+
+NOT_FINISHED = "not finished (denied, blocked or interrupted)"
+
+
+def _close_unfinished(db: Session, account_id: uuid.UUID, ev: CleanEvent) -> list[FleetCall]:
+    """A call denied at the permission prompt or blocked by a hook fires
+    PreToolUse and never PostToolUse (Plumb, Claude Code 2.1.317), so its row
+    would show running for ever. The turn's end closes what's still open from
+    before it. A real finish arriving later still wins (_call)."""
+    open_calls = db.execute(
+        select(FleetCall).where(
+            FleetCall.account_id == account_id,
+            FleetCall.session_id == ev.session_id,
+            FleetCall.finished_at.is_(None),
+            FleetCall.started_at.is_not(None),
+            FleetCall.started_at <= ev.ts,
+        )
+    ).scalars().all()
+    for c in open_calls:
+        c.finished_at, c.ok, c.error = ev.ts, False, NOT_FINISHED
+    if open_calls:
+        db.flush()
+    return list(open_calls)
 
 
 # `at` on the three activity tables is when the row was first seen: it only
@@ -173,6 +201,9 @@ def _call(db: Session, account_id: uuid.UUID, ev: CleanEvent) -> FleetCall:
         row.at = min(aware(row.at), ev.ts)
     else:
         # A repeated finish only fills in what it carries; it never wipes.
+        # A real finish after the turn-end backstop replaces its placeholder.
+        if row.error == NOT_FINISHED:
+            row.error, row.ok = None, None
         row.finished_at = ev.ts
         if "ok" in p:
             row.ok = p["ok"]
