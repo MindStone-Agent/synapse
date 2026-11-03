@@ -1129,3 +1129,27 @@ def test_turn_end_closes_calls_that_never_finished(app_client, activity_on):
     _post(_tls(), tok, [_finish(sid, "slow", "done", ts=_iso(t0 + timedelta(seconds=6)))])
     slow = next(c for c in _calls(sid) if c.tool_use_id == "slow")
     assert slow.ok is True and slow.error is None and slow.output_preview == "done"
+
+
+def test_compose_passes_every_fleet_setting_to_the_api(monkeypatch):
+    """Hearth, preparing the Spark rollout: compose passes only the env keys
+    it names, so a fleet setting missing from the api block can't be set from
+    .env. Every Settings field starting fleet_ (and base_url) must be named,
+    and with compose's defaults the app gets the same values as its own."""
+    from pathlib import Path
+
+    import yaml
+
+    from api.config import Settings
+
+    root = Path(__file__).resolve().parents[1]
+    env = yaml.safe_load((root / "docker-compose.yml").read_text())["services"]["api"]["environment"]
+    wanted = {f"SYNAPSE_{k.upper()}" for k in Settings.model_fields if k.startswith("fleet_")}
+    wanted.add("SYNAPSE_BASE_URL")
+    assert wanted <= set(env), sorted(wanted - set(env))
+    for key in sorted(wanted):
+        default = str(env[key]).split(":-", 1)[1].rstrip("}") if ":-" in str(env[key]) else ""
+        monkeypatch.setenv(key, default)
+    s = Settings()
+    assert s.fleet_activity is False and s.fleet_activity_hours == 72
+    assert s.fleet_activity_mb_per_hour == 50

@@ -295,6 +295,10 @@ GET   /v1/fleet/messages/{id}               # viewers, TLS only: a reply's full 
   - Short free text (task subjects, cwd names, subagent descriptions) gets the same redaction, and is dropped unread when it's over 4 times its cap, since those fields aren't charged like previews.
   - Anything over its cap is cut to a head and a tail with a `[truncated]` marker.
 - **The socket:** carries summaries only: a 240-character head, the status and the duration. The full input and output come only from the audited GETs.
+- **Deploy:**
+  - Caddy has two listeners (`web/Caddyfile`): `:8080` (plain, the LAN) sets `X-Forwarded-Proto: http`, and `:8444` sets `https` because TLS terminates in front of it (`tailscale serve --https=8445 http://127.0.0.1:8445`). The API trusts that header only from the compose subnet (`SYNAPSE_SUBNET`, `--forwarded-allow-ips`).
+  - **`:8444` must be published on host loopback only** (`127.0.0.1:<port>:8444`), from whichever overlay the host uses: `docker-compose.prod.yml` does it, and a host running base plus its own override can do it there instead. Published anywhere else, anyone who can reach it is "TLS" to the API.
+  - The fleet settings (`SYNAPSE_FLEET_ACTIVITY`, `_ACTIVITY_URL`, `_VIEWERS`, `_ACTIVITY_HOURS`, `_ACTIVITY_MB_PER_HOUR`, `_WS_ORIGINS`, and `SYNAPSE_BASE_URL`) are passed through in `docker-compose.yml`'s api block; compose ignores `.env` keys it doesn't name. A test checks every `fleet_` setting is listed.
 - **Retention:** previews live only in `fleet_calls`, `fleet_messages` and `fleet_subagents`, never in `fleet_events`. They're pruned hourly after `SYNAPSE_FLEET_ACTIVITY_HOURS` (72 by default), counted from when each row was first seen: re-sending an event never moves a row's time forward.
 - **Audit:** each expand writes an `audit_log` row naming the reader, the owning account, its session row and the client-reported `via` (`click`, or `follow` for follow mode). It outlives the 72 h prune. The 240-character heads in the timeline and on the socket are not audited, by design.
 
