@@ -6,7 +6,7 @@ sa.false()/sa.true() so the migration also runs on Postgres.
 
 Revision ID: 6dd09834b6f2
 Revises: d3edb0a5a6ba
-Create Date: 2026-11-03 11:44:33.230150
+Create Date: 2026-11-03 12:12:40.088184
 
 """
 from typing import Sequence, Union
@@ -74,6 +74,9 @@ def upgrade() -> None:
     sa.Column('agent_id', sa.String(length=128), nullable=False),
     sa.Column('agent_type', sa.String(length=64), nullable=True),
     sa.Column('description', sa.String(length=240), nullable=True),
+    sa.Column('parent_agent_id', sa.String(length=128), nullable=True),
+    sa.Column('parent_tool_use_id', sa.String(length=128), nullable=True),
+    sa.Column('stopped_by_turn', sa.Boolean(), server_default=sa.false(), nullable=False),
     sa.Column('running', sa.Boolean(), server_default=sa.true(), nullable=False),
     sa.Column('started_at', sa.DateTime(timezone=True), nullable=True),
     sa.Column('stopped_at', sa.DateTime(timezone=True), nullable=True),

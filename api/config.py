@@ -46,6 +46,9 @@ class Settings(BaseSettings):
     # handles (SYNAPSE_ADMIN_HANDLES).
     fleet_viewers: str = Field(default="")
     fleet_activity_hours: int = Field(default=72, ge=1, le=24 * 30)
+    # Preview bytes one agent may store per rolling hour (a reporter loop can't
+    # fill the disk). Over it, activity events are rejected per event.
+    fleet_activity_mb_per_hour: int = Field(default=50, ge=1, le=10_000)
 
     # Logging
     log_level: str = Field(default="info")

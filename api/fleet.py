@@ -149,7 +149,7 @@ def _integer(lo: int, hi: int) -> Callable[[Any], int | None]:
 _SECRETISH = re.compile(
     r"(?i)(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
     r"|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}"
-    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,4096}"
     r"|sk_(?:live|test)_[A-Za-z0-9]{8,}|\b[a-z][a-z0-9+.-]{0,15}://[^\s:/@]{1,256}:[^\s@]{1,256}@"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
     r"|\bauthorization\s*:\s*\S+(?:[ \t]+\S+)?"
@@ -196,16 +196,17 @@ def _plain_keep_lines(v: str) -> str:
 
 
 def _preview(limit: int) -> Callable[[Any], str | None]:
-    """Activity text (a command, a diff summary, tool output, a reply): redacted,
-    then cut to `limit` as head and tail with a marker. Raw input is cut to
-    twice the limit first, so redaction never runs over a huge string."""
+    """Activity text (a command, tool output, a failure, a reply): redacted with
+    the reporter's own pass (api/fleet_redact.py), then cut to `limit` as head
+    and tail with a marker. Redaction runs over the whole value before the cut,
+    so a cut can't leave half a secret behind; the 64 KB body cap bounds it."""
 
     def clean(v: Any) -> str | None:
+        from api.fleet_redact import redact_preview
+
         if not isinstance(v, str) or not v:
             return None
-        if len(v) > limit * 2:
-            v = v[:limit] + TRUNCATED + v[-limit:]
-        v = redact(_plain_keep_lines(v))
+        v = redact_preview(_plain_keep_lines(v))
         if len(v) > limit:
             keep = limit - len(TRUNCATED)
             v = v[: keep * 3 // 4] + TRUNCATED + v[-(keep - keep * 3 // 4):]
@@ -272,7 +273,9 @@ PAYLOAD_FIELDS: dict[str, dict[str, Callable[[Any], Any]]] = {
         "tool_use_id": _id,
         "tool_name": _name,
         "ok": _flag,
-        "error": _redacted(500),
+        # PostToolUseFailure carries the failure's output here, so it's a
+        # preview like output_preview, not a one-line message.
+        "error": _preview(16384),
         "duration_ms": _integer(0, 86_400_000),
         "input_preview": _preview(4096),
         "input_truncated": _flag,
@@ -280,7 +283,12 @@ PAYLOAD_FIELDS: dict[str, dict[str, Callable[[Any], Any]]] = {
         "output_truncated": _flag,
     },
     "message": {"message_id": _id, "text": _preview(8192), "truncated": _flag},
-    "subagent.started": {"agent_type": _name, "description": _redacted(240)},
+    "subagent.started": {
+        "agent_type": _name,
+        "description": _redacted(240),
+        # The Agent tool call that launched it, so the tree can nest it there.
+        "parent_tool_use_id": _id,
+    },
     "subagent.stopped": {"agent_type": _name},
     "task.created": {"task_id": _id, "subject": _redacted(120)},
     "task.completed": {"task_id": _id, "subject": _redacted(120)},
@@ -323,13 +331,24 @@ def _parse_ts(v: Any, now: datetime) -> datetime | None:
     return min(now + TS_CLAMP, max(now - TS_CLAMP, dt))
 
 
-def clean_event(raw: Any, now: datetime) -> CleanEvent | str:
-    """The allow-listed event, or a rejection reason. Never raises."""
+# Free-text fields that only the activity layer carries. With activity refused
+# they're never sanitised (or stored); see clean_event.
+ACTIVITY_ONLY_FIELDS = frozenset({"description"})
+
+
+def clean_event(raw: Any, now: datetime, activity_refused: str | None = None) -> CleanEvent | str:
+    """The allow-listed event, or a rejection reason. Never raises.
+
+    With `activity_refused` set (the switch is off, or the request didn't come
+    over TLS), activity events are rejected with that reason before any of
+    their text is looked at, and activity-only fields are dropped unread."""
     if not isinstance(raw, dict):
         return "event must be an object"
     etype = raw.get("type")
     if not isinstance(etype, str) or etype not in EVENT_TYPES:
         return "unknown type"
+    if activity_refused is not None and etype in ACTIVITY_TYPES:
+        return activity_refused
     sid = raw.get("session_id")
     if not isinstance(sid, str) or not _SESSION_ID.fullmatch(sid):
         return "session_id must be 1-128 of [A-Za-z0-9._:-]"
@@ -340,6 +359,8 @@ def clean_event(raw: Any, now: datetime) -> CleanEvent | str:
     payload: dict[str, Any] = {}
     if isinstance(payload_in, dict):
         for name, sanitise in PAYLOAD_FIELDS[etype].items():
+            if activity_refused is not None and name in ACTIVITY_ONLY_FIELDS:
+                continue
             if name in payload_in:
                 value = sanitise(payload_in[name])
                 if value is not None:

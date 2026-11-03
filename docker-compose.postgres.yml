@@ -40,6 +40,7 @@ services:
       SYNAPSE_BIND: 0.0.0.0:8000
       SYNAPSE_LOG_LEVEL: info
       SYNAPSE_ADMIN_HANDLES: ${SYNAPSE_ADMIN_HANDLES:-admin}
+      SYNAPSE_FORWARDED_ALLOW_IPS: ${SYNAPSE_SUBNET:-172.29.84.0/24}
     depends_on:
       postgres:
         condition: service_healthy
@@ -67,3 +68,11 @@ services:
 
 volumes:
   synapse-pg-data:
+
+networks:
+  # Pinned so the API can trust exactly its proxy for X-Forwarded-* (see
+  # scripts/entrypoint.sh). Override SYNAPSE_SUBNET if it clashes on a host.
+  default:
+    ipam:
+      config:
+        - subnet: ${SYNAPSE_SUBNET:-172.29.84.0/24}

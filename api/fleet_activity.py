@@ -15,10 +15,11 @@ even then only over TLS or from loopback (see routes/fleet.py).
 from __future__ import annotations
 
 import uuid
+from collections import deque
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, or_, select, text
 from sqlalchemy.orm import Session
 
 from api.config import get_settings
@@ -53,6 +54,42 @@ def _truncated(flag: Any, text: str | None) -> bool:
     return bool(flag) or bool(text and TRUNCATED in text)
 
 
+def _first_line(text: str | None, limit: int = 120) -> str | None:
+    """A summary's view of a failure: its first line ("Exit code 1"). The rest
+    is output, and output is only shown through the audited expand."""
+    if not text:
+        return None
+    line = text.split("\n", 1)[0]
+    return line if len(line) <= limit else line[:limit] + "…"
+
+
+PREVIEW_KEYS = ("input_preview", "output_preview", "error", "text", "description")
+
+
+class Budget:
+    """Preview bytes per account per rolling hour (SYNAPSE_FLEET_ACTIVITY_MB_PER_HOUR).
+    In-process, like the rate limiter; ingest runs in one worker."""
+
+    def __init__(self) -> None:
+        self._spent: dict[object, deque[tuple[float, int]]] = {}
+
+    def charge(self, account_id: object, ev: CleanEvent, t: float) -> CleanEvent | str:
+        size = sum(len(ev.payload.get(k) or "") for k in PREVIEW_KEYS)
+        if not size:
+            return ev
+        q = self._spent.setdefault(account_id, deque())
+        while q and t - q[0][0] >= 3600:
+            q.popleft()
+        cap = get_settings().fleet_activity_mb_per_hour * 1024 * 1024
+        if sum(n for _, n in q) + size > cap:
+            return "activity budget exceeded for this agent this hour"
+        q.append((t, size))
+        return ev
+
+
+budget = Budget()
+
+
 # --- Ingest -------------------------------------------------------------------
 
 
@@ -60,8 +97,12 @@ def record(db: Session, account_id: uuid.UUID, s: FleetSession, ev: CleanEvent) 
     """Store what this event adds to the activity layer. Returns the rows to
     publish. Runs inside ingest's transaction and lock."""
     p, t = ev.payload, ev.type
+    if s.state == "ended" and ev.ts > aware(s.state_at):
+        return []  # after the session ended: nothing more to show for it
     if t in ("tool.started", "tool.finished") and p.get("tool_use_id"):
-        return [_call(db, account_id, ev)]
+        rows: list[Any] = [_call(db, account_id, ev)]
+        sub = _revive(db, account_id, ev)
+        return rows + ([sub] if sub is not None else [])
     if t == "message" and p.get("message_id") and p.get("text"):
         row = _message(db, account_id, ev)
         return [row] if row is not None else []
@@ -79,6 +120,7 @@ def record(db: Session, account_id: uuid.UUID, s: FleetSession, ev: CleanEvent) 
         ).scalars().all()
         for sub in running:
             sub.running, sub.stopped_at, sub.at = False, ev.ts, ev.ts
+            sub.stopped_by_turn = True
         return list(running)
     return []
 
@@ -106,10 +148,16 @@ def _call(db: Session, account_id: uuid.UUID, ev: CleanEvent) -> FleetCall:
         row.started_at = ev.ts
         row.at = min(aware(row.at), ev.ts)
     else:
+        # A repeated finish only fills in what it carries; it never wipes.
         row.finished_at = ev.ts
-        row.ok = p.get("ok", row.ok if row.ok is not None else p.get("error") is None)
-        row.error = p.get("error")
-        row.duration_ms = p.get("duration_ms")
+        if "ok" in p:
+            row.ok = p["ok"]
+        elif row.ok is None:
+            row.ok = "error" not in p
+        if "error" in p:
+            row.error = p["error"]
+        if "duration_ms" in p:
+            row.duration_ms = p["duration_ms"]
         if p.get("output_preview"):
             row.output_preview = p["output_preview"]
             row.output_truncated = _truncated(p.get("output_truncated"), row.output_preview)
@@ -117,6 +165,20 @@ def _call(db: Session, account_id: uuid.UUID, ev: CleanEvent) -> FleetCall:
             row.at = ev.ts  # the start may still arrive; it will move `at` back
     db.flush()
     return row
+
+
+def _revive(db: Session, account_id: uuid.UUID, ev: CleanEvent) -> FleetSubagent | None:
+    """A call from a subagent the turn's end marked stopped (background work
+    that outlived the turn) shows it's still running."""
+    if not ev.agent_id:
+        return None
+    sub = _get(db, FleetSubagent, account_id, ev.session_id, agent_id=ev.agent_id)
+    if sub is None or sub.running or not sub.stopped_by_turn:
+        return None
+    sub.running, sub.stopped_by_turn, sub.stopped_at = True, False, None
+    sub.at = max(aware(sub.at), ev.ts)
+    db.flush()
+    return sub
 
 
 def _message(db: Session, account_id: uuid.UUID, ev: CleanEvent) -> FleetMessage | None:
@@ -140,6 +202,8 @@ def _subagent(db: Session, account_id: uuid.UUID, ev: CleanEvent, started: bool)
         db.add(row)
     row.agent_type = p.get("agent_type") or row.agent_type
     row.description = p.get("description") or row.description
+    row.parent_agent_id = row.parent_agent_id or ev.parent_agent_id
+    row.parent_tool_use_id = row.parent_tool_use_id or p.get("parent_tool_use_id")
     if started:
         row.started_at = ev.ts
         # A stop that overtook this start already ended it.
@@ -147,6 +211,7 @@ def _subagent(db: Session, account_id: uuid.UUID, ev: CleanEvent, started: bool)
     else:
         row.stopped_at = ev.ts
         row.running = False
+        row.stopped_by_turn = False
     row.at = max(aware(row.at), ev.ts)
     db.flush()
     return row
@@ -164,9 +229,9 @@ def call_summary(c: FleetCall) -> dict[str, Any]:
         "agent_id": c.agent_id,
         "tool_name": c.tool_name,
         "input_head": _head(c.input_preview),
-        "has_output": bool(c.output_preview),
+        "has_output": bool(c.output_preview or c.error),
         "status": status,
-        "error": _head(c.error),
+        "error_line": _first_line(c.error),
         "duration_ms": c.duration_ms,
         "started_at": iso(c.started_at),
         "finished_at": iso(c.finished_at),
@@ -202,6 +267,8 @@ def subagent_summary(sa: FleetSubagent) -> dict[str, Any]:
         "session_id": sa.session_id,
         "agent_type": sa.agent_type,
         "description": sa.description,
+        "parent_agent_id": sa.parent_agent_id,
+        "parent_tool_use_id": sa.parent_tool_use_id,
         "running": sa.running,
         "started_at": iso(sa.started_at),
         "stopped_at": iso(sa.stopped_at),
@@ -229,10 +296,26 @@ def session_row(db: Session, row_id: uuid.UUID) -> FleetSession | None:
     return db.get(FleetSession, row_id)
 
 
+def encode_cursor(item: dict[str, Any]) -> str:
+    return f"{item['at']}|{item['id']}"
+
+
+def decode_cursor(v: str) -> tuple[datetime, uuid.UUID]:
+    at, _, rid = v.partition("|")
+    return aware(datetime.fromisoformat(at.replace("Z", "+00:00"))), uuid.UUID(rid)
+
+
 def timeline(
-    db: Session, s: FleetSession, agent_id: str | None, before: datetime | None, limit: int
+    db: Session,
+    s: FleetSession,
+    agent_id: str | None,
+    before: tuple[datetime, uuid.UUID] | None,
+    limit: int,
 ) -> dict[str, Any]:
-    """Calls and replies for one session, newest first, merged by time."""
+    """Calls and replies for one session, newest first, merged by (at, id).
+
+    The cursor is the last item's (at, id), so rows sharing a timestamp (the
+    ±5 min clamp gives a whole backlog the same one) are never skipped."""
     cutoff = now_utc() - retention()
 
     def scoped(model):  # type: ignore[no-untyped-def]
@@ -244,16 +327,18 @@ def timeline(
         elif agent_id:
             q = q.where(model.agent_id == agent_id)
         if before is not None:
-            q = q.where(model.at < before)
-        return q.order_by(model.at.desc()).limit(limit)
+            at, rid = before
+            q = q.where(or_(model.at < at, and_(model.at == at, model.id < rid)))
+        return q.order_by(model.at.desc(), model.id.desc()).limit(limit)
 
     calls = db.execute(scoped(FleetCall)).scalars().all()
     msgs = db.execute(scoped(FleetMessage)).scalars().all()
-    items = [{"kind": "call", **call_summary(c)} for c in calls]
-    items += [{"kind": "message", **message_summary(m)} for m in msgs]
-    items.sort(key=lambda x: x["at"] or "", reverse=True)
-    items = items[:limit]
-    return {"items": items, "next_before": items[-1]["at"] if len(items) == limit else None}
+    rows = [(aware(c.at), c.id, {"kind": "call", **call_summary(c)}) for c in calls]
+    rows += [(aware(m.at), m.id, {"kind": "message", **message_summary(m)}) for m in msgs]
+    rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
+    items = [r[2] for r in rows[:limit]]
+    nxt = encode_cursor(items[-1]) if len(rows) > limit or len(items) == limit else None
+    return {"items": items, "next_before": nxt}
 
 
 def subagents(db: Session, s: FleetSession) -> list[dict[str, Any]]:
@@ -272,6 +357,8 @@ def subagents(db: Session, s: FleetSession) -> list[dict[str, Any]]:
 
 def audit_expand(db: Session, actor_id: uuid.UUID, kind: str, target_id: uuid.UUID,
                  meta: dict[str, Any]) -> None:
+    """`meta` carries `via`: "click" for a person opening a row, "follow" for
+    follow mode keeping the newest call open."""
     db.add(AuditLog(actor_account_id=actor_id, action=f"fleet.{kind}.expand",
                     target_type=f"fleet_{kind}", target_id=target_id, audit_metadata=meta))
     db.commit()
@@ -288,4 +375,9 @@ def prune(db: Session, now: datetime | None = None) -> int:
             or 0
         )
     db.commit()
+    if n and db.get_bind().dialect.name == "sqlite":
+        # Give the space back (needs auto_vacuum=INCREMENTAL, set once at
+        # deploy; a no-op otherwise). Postgres reclaims space itself.
+        db.execute(text("PRAGMA incremental_vacuum"))
+        db.commit()
     return n

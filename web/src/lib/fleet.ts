@@ -120,6 +120,8 @@ export function useFleet(includeEnded: boolean): {
   live: StreamStatus
   now: number
   rules: StaleRules
+  /** Server clock minus this browser's clock, in ms. */
+  skew: number
 } {
   const qc = useQueryClient()
   const key = ['fleet', includeEnded ? 'with-ended' : 'live'] as const
@@ -205,7 +207,7 @@ export function useFleet(includeEnded: boolean): {
   const waiting = (needsYou.data ?? [])
     .filter((c) => shownState(c, now, rules) === 'needs_you')
     .sort((a, b) => ms(a.waiting_since) - ms(b.waiting_since))
-  return { board, waiting, live, now, rules }
+  return { board, waiting, live, now, rules, skew }
 }
 
 export function ago(iso: string | null, now: number): string {

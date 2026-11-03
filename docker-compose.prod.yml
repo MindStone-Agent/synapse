@@ -19,6 +19,10 @@ services:
     ports:
       - "80:80"
       - "443:443"
+      # The TLS listener for `tailscale serve --https=8445 http://127.0.0.1:8445`
+      # (synapse#31). Host loopback only: Caddy tells the API this hop is
+      # https, so nothing off the host may reach it.
+      - "127.0.0.1:${SYNAPSE_TLS_UPSTREAM_PORT:-8445}:8444"
     environment:
       SYNAPSE_DOMAIN: ${SYNAPSE_DOMAIN}
     volumes:

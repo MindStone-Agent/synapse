@@ -12,12 +12,12 @@ humans can't post events.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import math
 import time
 import uuid
-from datetime import datetime
 from urllib.parse import urlsplit
 
 from fastapi import (
@@ -82,39 +82,45 @@ def _ingest_and_cards(account_id, events, now):  # type: ignore[no-untyped-def]
         return fleet.cards_for(db, ids, fleet.now_utc()), rejected, frames
 
 
-LOOPBACK = {"127.0.0.1", "::1", "localhost"}
-
-
 def activity_transport(request: Request) -> str | None:
     """Why activity can't be accepted on this request, or None if it can.
 
-    Activity carries commands and their output, so it needs the server switch
-    and either TLS or loopback. Behind the proxy, uvicorn runs with
-    --proxy-headers, so the scheme and client here are the ones the proxy saw
-    (only the proxy can reach the API container)."""
+    Activity carries commands and their output (Hearth's rulings on #31):
+    - the server switch must be on, else "activity disabled";
+    - and the request must have come over TLS, or from loopback for local dev.
+
+    "Over TLS" is the scheme uvicorn derives from X-Forwarded-Proto, which it
+    takes only from the proxies in --forwarded-allow-ips (the pinned compose
+    subnet, see scripts/entrypoint.sh). Caddy sets that header itself: https
+    on the loopback-only listener tailscale serve points at, http on the LAN
+    listener, whatever the client sent (web/Caddyfile)."""
     if not get_settings().fleet_activity:
-        return "activity is off on this server (SYNAPSE_FLEET_ACTIVITY)"
-    client = request.client.host if request.client else ""
-    if request.url.scheme == "https" or client in LOOPBACK:
+        return "activity disabled"
+    if request.url.scheme == "https":
         return None
-    return "activity needs TLS or loopback"
+    host = request.client.host if request.client else ""
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return None
+    except ValueError:
+        pass
+    return "activity needs TLS"
 
 
-def _gate_activity(ev: fleet.CleanEvent, refused: str | None) -> fleet.CleanEvent | str:
-    """With activity refused, a tool.finished still counts for status (as the
-    old `tool` event); a reply or a call's start is rejected; a subagent's
-    description is dropped."""
-    if refused is None:
-        return ev
-    if ev.type == "tool.finished":
-        name = ev.payload.get("tool_name")
-        ev.type, ev.payload = "tool", ({"tool_name": name} if name else {})
-        return ev
-    if ev.type in ("tool.started", "message"):
-        return refused
-    if ev.type == "subagent.started":
-        ev.payload.pop("description", None)
-    return ev
+def _clean_all(items, now, refused, account_id):  # type: ignore[no-untyped-def]
+    """Validate and redact a batch. CPU-bound (redaction over 16 KB previews),
+    so it runs in the threadpool, never on the event loop."""
+    valid: list[tuple[int, fleet.CleanEvent]] = []
+    rejected: list[dict[str, object]] = []
+    for i, item in enumerate(items):
+        result = fleet.clean_event(item, now, refused)
+        if not isinstance(result, str):
+            result = fleet_activity.budget.charge(account_id, result, time.monotonic())
+        if isinstance(result, str):
+            rejected.append({"index": i, "reason": result})
+        else:
+            valid.append((i, result))
+    return valid, rejected
 
 
 @router.post("/events", status_code=202)
@@ -138,17 +144,9 @@ async def post_events(request: Request, ctx: AuthContext = Depends(require_agent
         raise HTTPException(status_code=413, detail="At most 100 events per request")
 
     now = fleet.now_utc()
-    refused_activity = activity_transport(request)
-    valid: list[tuple[int, fleet.CleanEvent]] = []
-    rejected: list[dict[str, object]] = []
-    for i, item in enumerate(items):
-        result = fleet.clean_event(item, now)
-        if not isinstance(result, str):
-            result = _gate_activity(result, refused_activity)
-        if isinstance(result, str):
-            rejected.append({"index": i, "reason": result})
-        else:
-            valid.append((i, result))
+    valid, rejected = await run_in_threadpool(
+        _clean_all, items, now, activity_transport(request), ctx.account.id
+    )
 
     if valid:
         cards, refused, frames = await run_in_threadpool(
@@ -238,7 +236,7 @@ def _uuid_or_404(v: str) -> uuid.UUID:
 def session_timeline(
     row_id: str,
     agent_id: str | None = Query(default=None, max_length=128),
-    before: str | None = Query(default=None, max_length=64),
+    before: str | None = Query(default=None, max_length=128),
     limit: int = Query(default=100, ge=1, le=500),
     ctx: AuthContext = Depends(require_viewer),
     db: Session = Depends(get_session),
@@ -251,15 +249,19 @@ def session_timeline(
     cursor = None
     if before:
         try:
-            cursor = fleet.aware(datetime.fromisoformat(before.replace("Z", "+00:00")))
+            cursor = fleet_activity.decode_cursor(before)
         except ValueError:
             raise HTTPException(status_code=400, detail="Bad `before`") from None
     return fleet_activity.timeline(db, s, agent_id, cursor, limit)
 
 
+VIA = Query(default="click", pattern="^(click|follow)$")
+
+
 @router.get("/calls/{call_id}")
 def get_call(
     call_id: str,
+    via: str = VIA,
     ctx: AuthContext = Depends(require_viewer),
     db: Session = Depends(get_session),
 ) -> dict[str, object]:
@@ -268,13 +270,14 @@ def get_call(
     if c is None or fleet.aware(c.at) < fleet.now_utc() - fleet_activity.retention():
         raise HTTPException(status_code=404, detail="Not found")
     fleet_activity.audit_expand(db, ctx.account.id, "call", c.id,
-                                {"session_id": c.session_id, "tool_name": c.tool_name})
+                                {"session_id": c.session_id, "tool_name": c.tool_name, "via": via})
     return fleet_activity.call_full(c)
 
 
 @router.get("/messages/{message_id}")
 def get_message(
     message_id: str,
+    via: str = VIA,
     ctx: AuthContext = Depends(require_viewer),
     db: Session = Depends(get_session),
 ) -> dict[str, object]:
@@ -282,7 +285,8 @@ def get_message(
     m = db.get(FleetMessage, _uuid_or_404(message_id))
     if m is None or fleet.aware(m.at) < fleet.now_utc() - fleet_activity.retention():
         raise HTTPException(status_code=404, detail="Not found")
-    fleet_activity.audit_expand(db, ctx.account.id, "message", m.id, {"session_id": m.session_id})
+    fleet_activity.audit_expand(db, ctx.account.id, "message", m.id,
+                                {"session_id": m.session_id, "via": via})
     return {**fleet_activity.message_summary(m), "text": m.text, "truncated": m.truncated}
 
 
@@ -385,17 +389,21 @@ async def prune_loop() -> None:
     and silent session rows older than 7 days. Both run once at startup too."""
     hour = 0
     while True:
+        # Separate tries: a failed activity prune mustn't skip the daily one.
         try:
             n_act = await asyncio.to_thread(_prune_activity)
             if n_act:
                 log.info("fleet: pruned %d activity rows past retention", n_act)
-            if hour % 24 == 0:
+        except Exception:
+            log.exception("fleet: activity prune failed; will retry next hour")
+        if hour % 24 == 0:
+            try:
                 n_ev, n_s = await asyncio.to_thread(_prune_once)
                 if n_ev or n_s:
                     log.info("fleet: pruned %d events and %d sessions older than 7 days",
                              n_ev, n_s)
-        except Exception:
-            log.exception("fleet: prune failed; will retry next hour")
+            except Exception:
+                log.exception("fleet: daily prune failed; will retry tomorrow")
         hour += 1
         await asyncio.sleep(3600)
 

@@ -16,6 +16,7 @@ Subcommands:
     list-channels           list all channels
     list-tokens             list tokens for an agent (no raw values; only metadata)
     check-admin-scopes      exit 1 if any unrevoked agent token grants admin:* (the API won't start)
+    check-db                the database's dialect and, on SQLite, auto_vacuum and journal mode
 
 All commands operate against the engine configured by SYNAPSE_DATABASE_URL.
 """
@@ -542,6 +543,11 @@ def _build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=cmd_disable_push)
 
     sub.add_parser(
+        "check-db",
+        help="Show the database dialect, and on SQLite auto_vacuum and journal mode",
+    ).set_defaults(fn=cmd_check_db)
+
+    sub.add_parser(
         "check-admin-scopes",
         help="Exit 1 if any unrevoked agent token grants admin:* (the API refuses to start)",
     ).set_defaults(fn=cmd_check_admin_scopes)
@@ -563,6 +569,23 @@ def cmd_check_admin_scopes(_args: argparse.Namespace) -> int:
         }
     )
     return 1 if bad else 0
+
+
+def cmd_check_db(_args: argparse.Namespace) -> int:
+    """Shows whether the hourly Fleet prune can give space back: SQLite needs
+    auto_vacuum=INCREMENTAL (2), set once with a VACUUM at deploy."""
+    from sqlalchemy import text
+
+    with SessionFactory() as session:
+        dialect = session.get_bind().dialect.name
+        out: dict[str, Any] = {"dialect": dialect}
+        if dialect == "sqlite":
+            av = session.execute(text("PRAGMA auto_vacuum")).scalar()
+            out["auto_vacuum"] = {0: "none", 1: "full", 2: "incremental"}.get(av, av)
+            out["journal_mode"] = session.execute(text("PRAGMA journal_mode")).scalar()
+            out["freelist_pages"] = session.execute(text("PRAGMA freelist_count")).scalar()
+    _print(out)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

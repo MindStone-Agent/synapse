@@ -12,6 +12,8 @@ export interface SubagentNode {
   session_id: string
   agent_type: string | null
   description: string | null
+  parent_agent_id: string | null
+  parent_tool_use_id: string | null
   running: boolean
   started_at: string | null
   stopped_at: string | null
@@ -27,7 +29,9 @@ export interface CallItem {
   input_head: string | null
   has_output: boolean
   status: 'running' | 'ok' | 'error'
-  error: string | null
+  /** The failure's first line only ("Exit code 1"); the rest is in the
+   * audited detail. */
+  error_line: string | null
   duration_ms: number | null
   started_at: string | null
   finished_at: string | null
@@ -47,6 +51,7 @@ export interface MessageItem {
 export type TimelineItem = CallItem | MessageItem
 
 export interface CallDetail extends CallItem {
+  error: string | null
   input: string | null
   input_truncated: boolean
   output: string | null
@@ -109,10 +114,17 @@ export function useTimeline(
 /** The full call, fetched (and audited server-side) only when expanded.
  * `finishedAt` is in the key, so a running call's detail is fetched again
  * when its output lands. */
-export function useCallDetail(id: string, finishedAt: string | null, enabled: boolean) {
+export function useCallDetail(
+  id: string,
+  finishedAt: string | null,
+  enabled: boolean,
+  via: 'click' | 'follow' = 'click',
+) {
   return useQuery({
     queryKey: ['fleet', 'call', id, finishedAt ?? 'running'] as const,
-    queryFn: ({ signal }) => api<CallDetail>(`/v1/fleet/calls/${id}`, { signal }),
+    // `via` lands in the audit row, so the log tells a person's click from
+    // follow mode keeping the newest call open.
+    queryFn: ({ signal }) => api<CallDetail>(`/v1/fleet/calls/${id}?via=${via}`, { signal }),
     enabled,
     staleTime: Infinity,
   })
@@ -174,6 +186,30 @@ export function duration(msValue: number | null): string {
   if (msValue < 1000) return `${msValue} ms`
   const s = msValue / 1000
   return s < 60 ? `${s.toFixed(1)} s` : `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`
+}
+
+/** A tree of subagents: each under the agent that launched it. */
+export interface TreeNode {
+  sub: SubagentNode
+  depth: number
+}
+
+export function subagentTree(subs: SubagentNode[]): TreeNode[] {
+  const ids = new Set(subs.map((s) => s.agent_id))
+  const children = new Map<string | null, SubagentNode[]>()
+  for (const s of subs) {
+    const parent = s.parent_agent_id && ids.has(s.parent_agent_id) ? s.parent_agent_id : null
+    children.set(parent, [...(children.get(parent) ?? []), s])
+  }
+  const out: TreeNode[] = []
+  const walk = (parent: string | null, depth: number) => {
+    for (const s of children.get(parent) ?? []) {
+      out.push({ sub: s, depth })
+      if (depth < 8) walk(s.agent_id, depth + 1)
+    }
+  }
+  walk(null, 0)
+  return out
 }
 
 export function elapsed(startedAt: string | null, now: number): string {

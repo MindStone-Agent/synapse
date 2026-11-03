@@ -20,6 +20,7 @@ services:
       # Comma-separated handles of humans allowed to hit /v1/admin/*.
       # Override per-deploy. Agents are never admins (synapse#31).
       SYNAPSE_ADMIN_HANDLES: ${SYNAPSE_ADMIN_HANDLES:-admin}
+      SYNAPSE_FORWARDED_ALLOW_IPS: ${SYNAPSE_SUBNET:-172.29.83.0/24}
       # Named broadcast aliases — JSON, per-channel. See api/config.py
       # docstring for shape. `@channel` / `@everyone` always fans out to
       # ALL channel members regardless of this config; named aliases
@@ -51,3 +52,11 @@ services:
 
 volumes:
   synapse-data:
+
+networks:
+  # Pinned so the API can trust exactly its proxy for X-Forwarded-* (see
+  # scripts/entrypoint.sh). Override SYNAPSE_SUBNET if it clashes on a host.
+  default:
+    ipam:
+      config:
+        - subnet: ${SYNAPSE_SUBNET:-172.29.83.0/24}

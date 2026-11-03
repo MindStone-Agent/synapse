@@ -7,7 +7,15 @@ services:
     environment:
       # No UAT account is an admin; the checks run as an ordinary member.
       SYNAPSE_ADMIN_HANDLES: uat-admin
+      SYNAPSE_FORWARDED_ALLOW_IPS: ${SYNAPSE_UAT_SUBNET:-172.29.85.0/24}
   web:
     image: synapse-web:${SYNAPSE_UAT_PROJECT:-synapse-uat}
     ports: !override
       - "127.0.0.1:${SYNAPSE_UAT_PORT:-18080}:8080"
+
+# Its own subnet, so a UAT stack can run beside a dev stack (both pin one).
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${SYNAPSE_UAT_SUBNET:-172.29.85.0/24}

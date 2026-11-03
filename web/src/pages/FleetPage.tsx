@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ago, shownState, useFleet, type FleetCard, type FleetState, type StaleRules } from '../lib/fleet'
 import {
@@ -6,6 +6,7 @@ import {
   elapsed,
   useAgentsMeta,
   useCallDetail,
+  subagentTree,
   useMessageDetail,
   useTimeline,
   type AgentFilter,
@@ -192,8 +193,8 @@ const pre: React.CSSProperties = {
   wordBreak: 'break-word',
 }
 
-function CallBody({ item }: { item: CallItem }) {
-  const detail = useCallDetail(item.id, item.finished_at, true)
+function CallBody({ item, via }: { item: CallItem; via: 'click' | 'follow' }) {
+  const detail = useCallDetail(item.id, item.finished_at, true, via)
   if (detail.isLoading) return <p className="font-mono text-[11px]" style={{ color: 'var(--muted)' }}>loading…</p>
   if (detail.isError)
     return (
@@ -210,7 +211,12 @@ function CallBody({ item }: { item: CallItem }) {
       </p>
       <pre className="p-2 font-mono text-[11px]" style={pre}>{d.input ?? '—'}</pre>
       {d.error && (
-        <pre className="p-2 font-mono text-[11px]" style={{ ...pre, color: 'var(--error)' }}>{d.error}</pre>
+        <>
+          <p className="font-mono text-[10px] uppercase tracking-[0.16em]" style={{ color: 'var(--error)' }}>
+            failure
+          </p>
+          <pre className="p-2 font-mono text-[11px]" style={{ ...pre, color: 'var(--error)' }}>{d.error}</pre>
+        </>
       )}
       <p className="font-mono text-[10px] uppercase tracking-[0.16em]" style={{ color: 'var(--muted)' }}>
         output{d.output_truncated ? ' · truncated' : ''}
@@ -224,6 +230,12 @@ function CallBody({ item }: { item: CallItem }) {
 
 function MessageBody({ item }: { item: MessageItem }) {
   const detail = useMessageDetail(item.id, true)
+  if (detail.isError)
+    return (
+      <p className="font-mono text-[11px]" style={{ color: 'var(--error)' }}>
+        {(detail.error as Error).message}
+      </p>
+    )
   return (
     <pre className="p-2 font-mono text-[11px]" style={pre}>
       {detail.data?.text ?? 'loading…'}
@@ -231,11 +243,23 @@ function MessageBody({ item }: { item: MessageItem }) {
   )
 }
 
-function StatusBadge({ item, now }: { item: CallItem; now: number }) {
+/** A per-second clock for a running call, so its elapsed time moves. */
+function useSecondTick(active: boolean): number {
+  const [t, setT] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active) return
+    const id = setInterval(() => setT(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [active])
+  return t
+}
+
+function StatusBadge({ item, skew }: { item: CallItem; skew: number }) {
+  const tick = useSecondTick(item.status === 'running')
   if (item.status === 'running')
     return (
       <span className="font-mono text-[10px]" style={{ color: 'var(--accent-text)' }}>
-        <span className="fleet-spin" aria-hidden>◐</span> {elapsed(item.started_at, now)}
+        <span className="fleet-spin" aria-hidden>◐</span> {elapsed(item.started_at, tick + skew)}
       </span>
     )
   return (
@@ -251,15 +275,21 @@ function StatusBadge({ item, now }: { item: CallItem; now: number }) {
 function TimelineRow({
   item,
   open,
+  followed,
   onToggle,
   now,
+  skew,
   who,
+  showWho,
 }: {
   item: TimelineItem
   open: boolean
+  followed: boolean
   onToggle: () => void
   now: number
+  skew: number
   who: string
+  showWho: boolean
 }) {
   const canOpen = item.kind === 'call' || item.long
   return (
@@ -281,13 +311,23 @@ function TimelineRow({
         </span>
         {item.kind === 'call' ? (
           <>
+            {showWho && (
+              <span className="hidden shrink-0 font-mono text-[10px] sm:inline" style={{ color: 'var(--muted)' }}>
+                {who}
+              </span>
+            )}
             <span className="shrink-0 font-mono text-[11px]" style={{ color: 'var(--accent-text)' }}>
               {item.tool_name ?? 'tool'}
             </span>
             <span className="min-w-0 flex-1 truncate font-mono text-[11px]" style={{ color: 'var(--text-strong)' }}>
               {item.input_head ?? ''}
             </span>
-            <StatusBadge item={item} now={now} />
+            {item.error_line && item.status === 'error' && (
+              <span className="hidden max-w-[12rem] truncate font-mono text-[10px] md:inline" style={{ color: 'var(--error)' }}>
+                {item.error_line}
+              </span>
+            )}
+            <StatusBadge item={item} skew={skew} />
           </>
         ) : (
           <span className="min-w-0 flex-1 font-mono text-[11px]" style={{ color: 'var(--text)' }}>
@@ -296,7 +336,7 @@ function TimelineRow({
           </span>
         )}
       </button>
-      {open && item.kind === 'call' && <CallBody item={item} />}
+      {open && item.kind === 'call' && <CallBody item={item} via={followed ? 'follow' : 'click'} />}
       {open && item.kind === 'message' && <MessageBody item={item} />}
     </li>
   )
@@ -306,18 +346,26 @@ function Activity({
   card,
   subagents,
   now,
+  skew,
 }: {
   card: FleetCard
   subagents: SubagentNode[]
   now: number
+  skew: number
 }) {
   const [filter, setFilter] = useState<AgentFilter>('all')
   const [follow, setFollow] = useState(true)
   const [opened, setOpened] = useState<Set<string>>(() => new Set())
   const timeline = useTimeline(card.handle, card.session_id, card.id, filter, true)
   const items = timeline.data ?? []
-  // Follow mode keeps the newest call open, so you watch it run and finish.
+  // Follow mode keeps the newest call open, so you watch it run and finish,
+  // and scrolls the list back to the newest entry when one arrives.
   const followId = follow ? items.find((i) => i.kind === 'call')?.id : undefined
+  const listRef = useRef<HTMLUListElement>(null)
+  const newest = items[0]?.id
+  useEffect(() => {
+    if (follow && listRef.current) listRef.current.scrollTop = 0
+  }, [follow, newest])
   const names = new Map(subagents.map((s) => [s.agent_id, s.agent_type ?? 'subagent']))
   const toggle = (id: string) =>
     setOpened((prev) => {
@@ -327,14 +375,23 @@ function Activity({
       return next
     })
 
-  const node = (key: AgentFilter, label: string, sub: string | null, running: boolean | null) => (
-    <li key={key}>
+  const node = (
+    key: AgentFilter,
+    label: string,
+    sub: string | null,
+    running: boolean | null,
+    depth = 0,
+  ) => (
+    <li key={key} style={{ paddingLeft: depth ? `${Math.min(depth, 6) * 0.75}rem` : undefined }}>
       <button
         type="button"
         onClick={() => setFilter(key)}
         aria-pressed={filter === key}
         className="flex w-full min-w-0 flex-col rounded-md px-2 py-1 text-left"
-        style={{ background: filter === key ? 'var(--accent-soft)' : 'transparent' }}
+        style={{
+          background: filter === key ? 'var(--accent-soft)' : 'transparent',
+          borderLeft: depth ? '1px solid var(--border-soft)' : undefined,
+        }}
       >
         <span className="flex items-center gap-2 font-mono text-[11px]" style={{ color: 'var(--text-strong)' }}>
           {running !== null && (
@@ -359,8 +416,8 @@ function Activity({
         <ul className="flex flex-col gap-0.5">
           {node('all', 'everything', null, null)}
           {node('main', `@${card.handle}`, 'main agent', null)}
-          {subagents.map((s) =>
-            node(s.agent_id, s.agent_type ?? 'subagent', s.description, s.running),
+          {subagentTree(subagents).map(({ sub: s, depth }) =>
+            node(s.agent_id, s.agent_type ?? 'subagent', s.description, s.running, depth + 1),
           )}
         </ul>
       </nav>
@@ -385,18 +442,22 @@ function Activity({
             Nothing yet. Calls and replies show here as they happen.
           </p>
         )}
-        <ul className="flex max-h-[32rem] flex-col overflow-y-auto" data-testid="timeline">
+        <ul ref={listRef} className="flex max-h-[32rem] flex-col overflow-y-auto" data-testid="timeline">
           {items.map((item) => (
             <TimelineRow
               key={item.id}
               item={item}
               now={now}
+              skew={skew}
+              followed={item.id === followId}
               open={opened.has(item.id) || item.id === followId}
               onToggle={() => {
+                // Closing the row follow opened turns follow off and closes it.
                 if (item.id === followId) setFollow(false)
-                toggle(item.id)
+                else toggle(item.id)
               }}
               who={item.agent_id ? (names.get(item.agent_id) ?? 'subagent') : `@${card.handle}`}
+              showWho={filter === 'all'}
             />
           ))}
         </ul>
@@ -410,6 +471,7 @@ function AgentPanel({
   meta,
   activity,
   now,
+  skew,
   rules,
   dm,
 }: {
@@ -417,6 +479,7 @@ function AgentPanel({
   meta: AgentPanelMeta | undefined
   activity: boolean
   now: number
+  skew: number
   rules: StaleRules
   dm: string | undefined
 }) {
@@ -424,8 +487,11 @@ function AgentPanel({
   const live = cards.filter((c) => !['ended', 'stale'].includes(shownState(c, now, rules)))
   const current = live[0] ?? cards[0]
   const previous = cards.filter((c) => c.id !== current.id)
+  // A viewer can look back at a previous session's activity in this panel.
+  const [viewing, setViewing] = useState<string | null>(null)
+  const shown = previous.find((c) => c.id === viewing) ?? current
   const subagents =
-    meta && meta.current.session_id === current.session_id ? (meta.subagents ?? []) : []
+    meta && meta.current.session_id === shown.session_id ? (meta.subagents ?? []) : []
   return (
     <article
       className="flex min-w-0 flex-col gap-4 p-4"
@@ -439,7 +505,17 @@ function AgentPanel({
     >
       <StatusHeader c={current} now={now} dm={dm} rules={rules} />
       {activity ? (
-        <Activity key={current.id} card={current} subagents={subagents} now={now} />
+        <>
+          {shown.id !== current.id && (
+            <p className="flex flex-wrap items-baseline gap-2 font-mono text-[11px]" style={{ color: 'var(--accent-text)' }}>
+              showing a previous session ({shown.cwd_name ?? shown.session_id.slice(0, 8)})
+              <button type="button" className="underline" onClick={() => setViewing(null)}>
+                back to current
+              </button>
+            </p>
+          )}
+          <Activity key={shown.id} card={shown} subagents={subagents} now={now} skew={skew} />
+        </>
       ) : (
         <p className="font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
           Tool calls and replies are visible to fleet viewers only.
@@ -456,6 +532,16 @@ function AgentPanel({
                 <StateChip state={shownState(c, now, rules)} />
                 <span style={{ color: 'var(--text-strong)' }}>{c.cwd_name ?? c.session_id.slice(0, 8)}</span>
                 <span style={{ color: 'var(--muted)' }}>{c.machine ?? ''} · last seen {ago(c.last_event_at, now)}</span>
+                {activity && (
+                  <button
+                    type="button"
+                    className="underline"
+                    style={{ color: 'var(--accent-text)' }}
+                    onClick={() => setViewing(c.id)}
+                  >
+                    view activity
+                  </button>
+                )}
               </li>
             ))}
           </ul>
@@ -467,7 +553,7 @@ function AgentPanel({
 
 export function FleetPage() {
   // Ended sessions are loaded too: they're each panel's "previous sessions".
-  const { board, waiting, live, now, rules } = useFleet(true)
+  const { board, waiting, live, now, rules, skew } = useFleet(true)
   const agentsMeta = useAgentsMeta()
   const sessions = board.data?.sessions ?? []
   const dms = board.data?.dm_slugs ?? {}
@@ -553,6 +639,7 @@ export function FleetPage() {
           meta={metaByHandle.get(handle)}
           activity={activity}
           now={now}
+          skew={skew}
           rules={rules}
           dm={dms[handle]}
         />

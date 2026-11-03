@@ -545,6 +545,14 @@ class FleetSubagent(Base):
     agent_id: Mapped[str] = mapped_column(String(128), nullable=False)
     agent_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     description: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    # The tree: which agent launched it, and through which Agent tool call.
+    parent_agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    parent_tool_use_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # Stopped by the turn's end (Hearth's self-healing reset), not by its own
+    # subagent.stopped: a later call from it shows it's still running.
+    stopped_by_turn: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.false()
+    )
     running: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=sa.true()
     )
