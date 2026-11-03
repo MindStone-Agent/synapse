@@ -73,6 +73,8 @@ ADVERSARIAL = [
     "kind: Secret\ndata:\n" + "  .x: |\n" * 8000,
     "kind: Secret\n---\n" * 4000,
     "=" + "Ab1/" * 16000,
+    "password=" * 7200,
+    "\r\n" * 30000,
 ]
 
 
@@ -233,3 +235,16 @@ def test_snap_moves_window_edges_out_to_a_boundary():
     lo, hi = _snap(text, text.index("40qk") + 3, text.index("gamma") + 2)
     assert text[lo:hi] == "beta40qk27xxgljt6je59 gamma"
     assert _snap("x" * 300, 150, 160) == (150, 160)  # no boundary within 64: unchanged
+
+
+@pytest.mark.parametrize("case", [c for c in FIXTURES["secret"] if "\n" in c["input"]],
+                         ids=lambda c: c["name"])
+def test_every_multi_line_fixture_with_windows_line_endings(case):
+    """Plumb, round 3: `$` doesn't match before \\r, so CRLF text got past the
+    line-anchored rules. Both the bare redactor and the preview path."""
+    from api.fleet import _preview
+
+    crlf = case["input"].replace("\n", "\r\n")
+    assert case["leak"] not in redact_preview(crlf)
+    assert case["leak"] not in (_preview(65536)(crlf) or "")
+    assert case["leak"] not in redact_preview(case["input"].replace("\n", "\r"))

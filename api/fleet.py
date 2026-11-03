@@ -202,7 +202,10 @@ TRUNCATED = "\n… [truncated] …\n"
 
 
 def _plain_keep_lines(v: str) -> str:
-    """Like _plain, but keeps newlines and tabs: previews are multi-line."""
+    """Like _plain, but keeps newlines and tabs: previews are multi-line.
+    CRLF and lone CR become a newline, not a space, so line-anchored rules
+    still see the line's end."""
+    v = v.replace("\r\n", "\n").replace("\r", "\n")
     return "".join(
         ch if ch in "\n\t" or unicodedata.category(ch) != "Cc" else " "
         for ch in v
