@@ -80,9 +80,23 @@ ADVERSARIAL = [
 
 @pytest.mark.parametrize("text", ADVERSARIAL, ids=lambda t: repr(t[:12]))
 def test_no_rule_is_slow_on_64kb(text):
-    t = time.perf_counter()
-    redact_preview(text)
-    assert time.perf_counter() - t < 0.5  # linear rules take tens of ms here
+    """Linear, measured on this machine: 64 KB may take at most 8x as long
+    as its first 16 KB (linear is 4x; quadratic is 16x), plus an absolute
+    ceiling for anything pathological. A fixed limit failed on the slower CI
+    runner (0.59 s for a linear 0.38 s locally)."""
+
+    def best(s: str) -> float:
+        times = []
+        for _ in range(3):
+            t = time.perf_counter()
+            redact_preview(s)
+            times.append(time.perf_counter() - t)
+        return min(times)
+
+    big = best(text)
+    small = max(best(text[: len(text) // 4]), 0.005)
+    assert big / small <= 8, (round(big, 3), round(small, 3))
+    assert big < 3.0
 
 
 def test_a_secret_found_in_one_chunk_is_redacted_in_another():
