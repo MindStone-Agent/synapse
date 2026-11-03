@@ -20,7 +20,7 @@ from collections import deque
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, delete, or_, select, text
+from sqlalchemy import and_, delete, or_, select, text, true
 from sqlalchemy.orm import Session
 
 from api.config import get_settings
@@ -131,6 +131,8 @@ def record(db: Session, account_id: uuid.UUID, s: FleetSession, ev: CleanEvent) 
         return [sub]
     if t == "turn.ended":
         closed = _close_unfinished(db, account_id, ev.session_id, None, ev.ts)
+    elif t == "session.ended":
+        closed = _close_unfinished(db, account_id, ev.session_id, "*", ev.ts)
     else:
         closed = []
     if t == "turn.ended" and s.state == "idle" and aware(s.state_at) == ev.ts:
@@ -161,7 +163,24 @@ def _close_unfinished(db: Session, account_id: uuid.UUID, session_id: str,
     end; a subagent's at its own subagent.stopped, since its work can outlive
     the parent's turn (round 5). Only calls started before that point. A
     real finish arriving later still wins (_call)."""
-    who = FleetCall.agent_id.is_(None) if agent_id is None else FleetCall.agent_id == agent_id
+    if agent_id is None:
+        # the main agent's, and any caller that isn't a subagent still
+        # running (one whose stop was lost, or an id with no subagent row):
+        # those would otherwise stay open for ever (round 6). Runs before
+        # the turn's end marks the running ones stopped.
+        # running, or marked stopped by an earlier turn's end (background
+        # work that can outlive the parent's turn): those close at their own
+        # stop, or at the session's end if that stop is lost (final pass).
+        running = select(FleetSubagent.agent_id).where(
+            FleetSubagent.account_id == account_id,
+            FleetSubagent.session_id == session_id,
+            or_(FleetSubagent.running.is_(True), FleetSubagent.stopped_by_turn.is_(True)),
+        )
+        who = or_(FleetCall.agent_id.is_(None), FleetCall.agent_id.not_in(running))
+    elif agent_id == "*":  # the session ended: everything still open
+        who = true()
+    else:
+        who = FleetCall.agent_id == agent_id
     open_calls = db.execute(
         select(FleetCall).where(
             FleetCall.account_id == account_id,

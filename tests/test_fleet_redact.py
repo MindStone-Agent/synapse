@@ -80,9 +80,23 @@ ADVERSARIAL = [
 
 @pytest.mark.parametrize("text", ADVERSARIAL, ids=lambda t: repr(t[:12]))
 def test_no_rule_is_slow_on_64kb(text):
-    t = time.perf_counter()
-    redact_preview(text)
-    assert time.perf_counter() - t < 0.5  # linear rules take tens of ms here
+    """Linear, measured on this machine: 64 KB may take at most 8x as long
+    as its first 16 KB (linear is 4x; quadratic is 16x), plus an absolute
+    ceiling for anything pathological. A fixed limit failed on the slower CI
+    runner (0.59 s for a linear 0.38 s locally)."""
+
+    def best(s: str) -> float:
+        times = []
+        for _ in range(3):
+            t = time.perf_counter()
+            redact_preview(s)
+            times.append(time.perf_counter() - t)
+        return min(times)
+
+    big = best(text)
+    small = max(best(text[: len(text) // 4]), 0.005)
+    assert big / small <= 8, (round(big, 3), round(small, 3))
+    assert big < 3.0
 
 
 def test_a_secret_found_in_one_chunk_is_redacted_in_another():
@@ -173,7 +187,8 @@ def test_every_one_line_fixture_survives_a_hard_cut_through_it(case):
     from api import fleet_redact
 
     s = case["input"]
-    for k in (1, len(s) // 2, max(1, len(s) - 8)):
+    # every offset (round 6: three points missed a cut 16 characters in)
+    for k in range(1, len(s), 1 if len(s) <= 160 else 3):
         text = "," * (fleet_redact._CHUNK - k) + s + "," * 1200
         assert case["leak"] not in redact_preview(text), (case["name"], k)
 
@@ -328,3 +343,12 @@ def test_a_repeat_without_padding_or_its_cookie_name_is_redacted():
     out = redact_preview('kind: Secret\ndata:\n  k: c2VjcmV0dmFsdWU=\nlater c2VjcmV0dmFsdWU here\n'
                          "Cookie: sid=AbC123xyz987; theme=dark\nthen AbC123xyz987 again")
     assert "c2VjcmV0dmFsdWU" not in out and "AbC123xyz987" not in out
+
+
+def test_a_later_data_object_in_the_other_quoting_is_still_redacted():
+    """Final pass: the pair-scan fallback redacted the rest of the line in one
+    quoting style, so a later "data" object in the other style was skipped."""
+    for v in ('3', 'null'):
+        text = ('{"out": "{\\"data\\": {\\"count\\": ' + v + '}}", "kind": "Secret", '
+                '"data": {"pw": "c2VjcmV0MTIz"}}')
+        assert "c2VjcmV0MTIz" not in redact_preview(text), v
