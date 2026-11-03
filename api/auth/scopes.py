@@ -25,8 +25,11 @@ ADMIN_SCOPE = "admin:*"
 
 
 def grants_admin(scope: str) -> bool:
-    """True if `scope` is admin:* or a wildcard that matches it (`*:*`)."""
-    return scope == ADMIN_SCOPE or _scope_matches(scope, ADMIN_SCOPE)
+    """True if `scope` is admin:* or a wildcard that matches it (`*:*`), or a
+    bare `*`: it matches no two-part scope today only because of segment
+    counting, and would grant any single-segment scope a route ever checks
+    (Aegis, #34), so it's refused on intent."""
+    return scope in (ADMIN_SCOPE, "*") or _scope_matches(scope, ADMIN_SCOPE)
 
 
 def admin_scopes(scopes: Iterable[str]) -> list[str]:

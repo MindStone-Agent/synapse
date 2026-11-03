@@ -13,7 +13,6 @@ Every rule is bounded, so a 64 KB preview can't make one go quadratic.
 from __future__ import annotations
 
 # ruff: noqa: E501  (the patterns read best on one line each)
-
 import re
 
 from api.vendor.scrubber import scrub

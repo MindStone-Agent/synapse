@@ -87,16 +87,6 @@ def _plain(v: str) -> str:
     )
 
 
-def _text(limit: int) -> Callable[[Any], str | None]:
-    def clean(v: Any) -> str | None:
-        if not isinstance(v, str):
-            return None
-        v = _plain(v[: limit * 4]).strip()
-        return v[:limit] or None
-
-    return clean
-
-
 def _token(limit: int, pattern: str = r"[A-Za-z0-9._:@/+\[\]-]") -> Callable[[Any], str | None]:
     """A name or id: no spaces, no free text. Anything else is dropped whole."""
     rx = re.compile(f"{pattern}{{1,{limit}}}")
@@ -143,9 +133,9 @@ def _integer(lo: int, hi: int) -> Callable[[Any], int | None]:
 # might miss. The generic rule needs a 32-character run of letters and digits
 # (base64 or hex, no - / _), with both, so kebab-case names, paths, UUIDs and
 # test_names_like_this survive. "pass:" needs an 8-character value, so "make
-# tests pass: fix" survives too. Every pattern is linear in the text (bounded
-# repeats where a pattern could otherwise rescan a long run), which matters
-# for 16 KB tool output.
+# tests pass: fix" survives too. Every pattern is linear (bounded repeats, a
+# left guard where a rule could restart inside a long run), because redaction
+# runs over the whole value before it's cut, up to the 64 KB body cap.
 _SECRETISH = re.compile(
     r"(?i)(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
     r"|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}"
@@ -171,14 +161,25 @@ def redact(v: str) -> str:
     )
 
 
+def _cut(v: str, limit: int) -> str:
+    """Cut to `limit`, dropping a word the cut would split: the fragment of a
+    secret too long to have matched whole must not survive."""
+    if len(v) <= limit:
+        return v
+    head = v[:limit]
+    if not v[limit].isspace():
+        head = re.sub(r"\S+$", "", head)
+    return head.rstrip()
+
+
 def _redacted(limit: int) -> Callable[[Any], str | None]:
-    text = _text(400)
+    """Free text: redact the whole value (bounded by the body cap), then cut."""
 
     def clean(v: Any) -> str | None:
-        v = text(v)
-        if v is None:
+        if not isinstance(v, str):
             return None
-        return redact(v)[:limit] or None
+        v = _plain(v).strip()
+        return _cut(redact(v), limit) or None
 
     return clean
 
@@ -224,14 +225,12 @@ ACTIVITY_TYPES = frozenset({"tool.started", "tool.finished", "message"})
 
 
 def _basename(limit: int) -> Callable[[Any], str | None]:
-    text = _text(limit * 4)
-    redact = _redacted(limit)
+    redact_cut = _redacted(limit)
 
     def clean(v: Any) -> str | None:
-        v = text(v)
-        if v is None:
+        if not isinstance(v, str):
             return None
-        return redact(re.split(r"[\\/]", v.rstrip("/\\"))[-1])
+        return redact_cut(re.split(r"[\\/]", _plain(v).strip().rstrip("/\\"))[-1])
 
     return clean
 
@@ -581,21 +580,17 @@ def _ingest_once(db, account_id, events, now):  # type: ignore[no-untyped-def]
     for index, ev in events:
         s = rows.get(ev.session_id)
         if s is not None:
-            if not _is_live(s, now) and _revives(s, ev):
+            was = _is_live(s, now)
+            if not was and _revives(s, ev) and live >= cap:
                 # Ended or stale, and this event would bring it back: it has to
                 # fit under the cap, the same as a new session.
-                if live >= cap:
-                    rejected.append({"index": index, "reason": TOO_MANY})
-                    continue
-                touched[ev.session_id] = s
-                apply_event(s, ev)
-                if _is_live(s, now):
-                    live += 1
-            else:
-                touched[ev.session_id] = s
-                apply_event(s, ev)
-                if not _is_live(s, now):
-                    live -= 1
+                rejected.append({"index": index, "reason": TOO_MANY})
+                continue
+            touched[ev.session_id] = s
+            apply_event(s, ev)
+            # Count the change, not the state: a no-op on a row that was never
+            # live must not lower the count.
+            live += int(_is_live(s, now)) - int(was)
             recorded.extend(fleet_activity.record(db, account_id, s, ev))
         else:
             if live >= cap:
@@ -791,25 +786,28 @@ def dm_slugs(db: Session, viewer_id: uuid.UUID) -> dict[str, str]:
 
 
 class RateLimiter:
-    """Token bucket per token (Hearth's call on #31): a burst of 100 requests,
-    refilled at 20 a second. In-process, like the hub; it runs on the event
-    loop only, so it needs no lock.
+    """Token bucket per token (Hearth's call on #31): a burst of 100 events,
+    refilled at 20 a second; a request costs one per event (#34). In-process,
+    like the hub; it runs on the event loop only, so it needs no lock.
 
-    `check` returns 0 when the request may go ahead, or the seconds until a
-    token is free (for Retry-After)."""
+    `check` returns 0 when the request may go ahead, or the seconds until
+    `cost` tokens are free (for Retry-After)."""
 
     def __init__(self, burst: int = RATE_BURST, refill: float = RATE_REFILL_PER_SECOND) -> None:
         self.burst = burst
         self.refill = refill
         self._buckets: dict[object, tuple[float, float]] = {}  # key -> (tokens, at)
 
-    def check(self, key: object, t: float) -> float:
+    def check(self, key: object, t: float, cost: float = 1.0) -> float:
+        """Spend `cost` tokens (one per event, so a 100-event batch costs what
+        it does to ingest), or return the seconds until that many are free."""
         tokens, at = self._buckets.get(key, (float(self.burst), t))
         tokens = min(float(self.burst), tokens + (t - at) * self.refill)
-        if tokens < 1.0:
+        cost = min(cost, float(self.burst))
+        if tokens < cost:
             self._buckets[key] = (tokens, t)
-            return (1.0 - tokens) / self.refill
-        self._buckets[key] = (tokens - 1.0, t)
+            return (cost - tokens) / self.refill
+        self._buckets[key] = (tokens - cost, t)
         if len(self._buckets) > 10_000:
             # A full bucket is the same as no entry; drop those.
             full = [k for k, (n, a) in self._buckets.items()

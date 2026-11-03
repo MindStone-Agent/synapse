@@ -37,6 +37,8 @@ packages = ["api"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+# A verbatim copy, pinned by sha256 (api/vendor/__init__.py): never reformat it.
+extend-exclude = ["api/vendor"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]

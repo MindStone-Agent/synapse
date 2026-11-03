@@ -646,3 +646,84 @@ def test_check_db_reports_auto_vacuum(app_client):
     rc_out = _admin("check-db")
     assert rc_out["dialect"] == "sqlite"
     assert rc_out["auto_vacuum"] in ("none", "full", "incremental")
+
+
+def test_ws_closes_when_a_viewer_loses_activity_access(app_client, activity_on, monkeypatch):
+    """#34's 60 s re-check, carried into the activity layer: a viewer taken off
+    the list stops getting activity frames (the socket closes with 4003, which
+    the client reconnects on, to the board without them), while a plain board
+    socket is left alone."""
+    import threading
+
+    from starlette.websockets import WebSocketDisconnect
+
+    from api.config import get_settings
+    from api.routes import fleet as fleet_routes
+
+    monkeypatch.setattr(fleet_routes, "WS_RECHECK_S", 0.2)
+    viewer = _viewer(app_client, "fa-revoke-viewer", monkeypatch)
+    _human("fa-revoke-plain")
+    plain = _login(app_client, "fa-revoke-plain")
+    with viewer.websocket_connect("/v1/fleet/ws") as vws, \
+            plain.websocket_connect("/v1/fleet/ws") as pws:
+        assert vws.receive_json()["activity"] is True
+        assert pws.receive_json()["activity"] is False
+        monkeypatch.setattr(get_settings(), "admin_handles", "someone-else")
+        got: dict[str, int] = {}
+
+        def read() -> None:
+            try:
+                while True:
+                    vws.receive_json()
+            except WebSocketDisconnect as e:
+                got["code"] = e.code
+
+        th = threading.Thread(target=read, daemon=True)
+        th.start()
+        th.join(10)
+        assert got.get("code") == 4003, "viewer socket still streaming activity"
+        # The plain socket survives several re-checks.
+        tok = _agent("fa-revoke-agent")
+        sid = "s-" + uuid.uuid4().hex
+        import time as _time
+
+        _time.sleep(0.5)
+        _post(app_client, tok, [_ev("turn.started", sid)])
+        for _ in range(20):
+            f = pws.receive_json()
+            if f["type"] == "fleet.session" and f["session"]["session_id"] == sid:
+                break
+        assert f["session"]["session_id"] == sid
+
+
+def test_ws_recheck_error_asks_the_client_to_reconnect(app_client, monkeypatch):
+    """Plumb's #34 nit: a transient error in the re-check (a locked database)
+    must not close a valid socket with 1008, which the client treats as final."""
+    import threading
+
+    from starlette.websockets import WebSocketDisconnect
+
+    from api.routes import fleet as fleet_routes
+
+    def boom(raw, db):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(fleet_routes, "WS_RECHECK_S", 0.2)
+    _human("fa-recheck-err")
+    human = _login(app_client, "fa-recheck-err")
+    with human.websocket_connect("/v1/fleet/ws") as ws:
+        ws.receive_json()
+        monkeypatch.setattr(fleet_routes, "_resolve_session", boom)
+        got: dict[str, int] = {}
+
+        def read() -> None:
+            try:
+                while True:
+                    ws.receive_json()
+            except WebSocketDisconnect as e:
+                got["code"] = e.code
+
+        th = threading.Thread(target=read, daemon=True)
+        th.start()
+        th.join(10)
+        assert got.get("code") == 1011

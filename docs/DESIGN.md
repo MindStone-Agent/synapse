@@ -246,7 +246,7 @@ GET   /v1/fleet/ws                # humans only: {"type": "fleet.session", "sess
 - **Privacy:** each event type has an allow-list of payload fields, and everything else is dropped before insert: no prompt text, tool inputs or tool outputs. Task subjects are capped at 120 characters and run through a secret-shape redaction.
 - **Limits:**
   - 100 events and 64 KB per request.
-  - Each token has a bucket: a burst of 100 requests, refilled at 20 a second. Over that it's a 429 with `Retry-After`.
+  - Each token has a bucket: a burst of 100 events, refilled at 20 a second, and a request costs one token per event it carries. Over that it's a 429 with `Retry-After`, and a batch the bucket can't cover is refused whole.
   - At most 50 live sessions per agent; live means not ended and not stale, so a crashed session frees its slot. An event that would start or bring back a session past that is rejected per event.
   - `ts` is converted to UTC and clamped to server time ±5 min.
   - Names and ids (`machine`, `tool_name`, `model`, `kind`, `task_id`, `agent_id`…) must be short tokens with no spaces, or they're dropped.

@@ -47,6 +47,25 @@ router = APIRouter(prefix="/v1/fleet", tags=["fleet"])
 
 limiter = fleet.RateLimiter()
 
+# How often an open board socket re-checks the session it was opened with: an
+# expired or deleted session, or an archived account, closes it within this
+# long. (Logout only clears the cookie today, so it doesn't count: #35.)
+WS_RECHECK_S = 60.0
+# Close codes. 1008 is final in the web client (web/src/lib/realtime.ts);
+# the other two make it reconnect, and the reconnect re-authenticates.
+WS_ACTIVITY_ENDED = 4003  # still a human, no longer a viewer: reconnect board-only
+WS_RECHECK_FAILED = 1011  # a transient error (say, "database is locked")
+
+_RATE_DETAIL = "Rate limit: burst 100 events, then 20 a second per token"
+
+
+def _too_fast(wait: float) -> JSONResponse:
+    return JSONResponse(
+        {"detail": _RATE_DETAIL},
+        status_code=429,
+        headers={"Retry-After": str(max(1, math.ceil(wait)))},
+    )
+
 
 def require_agent(ctx: AuthContext = Depends(get_current_auth)) -> AuthContext:
     if ctx.account.kind != "agent" or ctx.via != "bearer":
@@ -125,13 +144,12 @@ def _clean_all(items, now, refused, account_id):  # type: ignore[no-untyped-def]
 
 @router.post("/events", status_code=202)
 async def post_events(request: Request, ctx: AuthContext = Depends(require_agent)) -> JSONResponse:
+    # Charged per event: one token before the body is read (so an empty or
+    # broken request still costs something), the rest once the batch size is
+    # known. A batch the bucket can't cover is refused whole.
     wait = limiter.check(ctx.token_id, time.monotonic())
     if wait:
-        return JSONResponse(
-            {"detail": "Rate limit: burst 100, then 20 requests a second per token"},
-            status_code=429,
-            headers={"Retry-After": str(max(1, math.ceil(wait)))},
-        )
+        return _too_fast(wait)
     raw = await _read_capped(request)
     try:
         body = json.loads(raw)
@@ -142,6 +160,12 @@ async def post_events(request: Request, ctx: AuthContext = Depends(require_agent
     items = body["events"]
     if len(items) > fleet.MAX_EVENTS_PER_REQUEST:
         raise HTTPException(status_code=413, detail="At most 100 events per request")
+    if len(items) > 1:
+        rest = min(len(items), limiter.burst) - 1
+        wait = limiter.check(ctx.token_id, time.monotonic(), cost=rest)
+        if wait:
+            # The first token is already spent, and the retry pays it again.
+            return _too_fast(wait + 1 / limiter.refill)
 
     now = fleet.now_utc()
     valid, rejected = await run_in_threadpool(
@@ -363,7 +387,31 @@ async def fleet_stream(websocket: WebSocket) -> None:
         while True:
             await websocket.receive_text()
 
-    tasks = {asyncio.create_task(pump()), asyncio.create_task(drain())}
+    async def recheck() -> None:
+        # The handshake proved the session once; an expired or deleted session
+        # or an archived account must not leave the board streaming, and a
+        # viewer taken off SYNAPSE_FLEET_VIEWERS must stop getting activity
+        # frames (the client reconnects and gets the board without them).
+        while True:
+            await asyncio.sleep(WS_RECHECK_S)
+            try:
+                access = await run_in_threadpool(_session_access, raw_session)
+            except Exception:
+                log.warning("fleet ws: session re-check failed; asking the client to reconnect")
+                await websocket.close(code=WS_RECHECK_FAILED, reason="recheck failed")
+                return
+            if access is None:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="session ended")
+                return
+            if viewer and not access:
+                await websocket.close(code=WS_ACTIVITY_ENDED, reason="activity access ended")
+                return
+
+    tasks = {
+        asyncio.create_task(pump()),
+        asyncio.create_task(drain()),
+        asyncio.create_task(recheck()),
+    }
     if activity_q is not None:
         tasks.add(asyncio.create_task(pump_activity()))
     try:
@@ -382,6 +430,20 @@ async def fleet_stream(websocket: WebSocket) -> None:
             await websocket.close()
         except Exception:
             pass
+
+
+def _session_access(raw_session: str) -> bool | None:
+    """None if the session no longer proves a human; else whether that human
+    may still see activity. Anything but an auth refusal (a database error)
+    raises, so the caller can tell "signed out" from "try again"."""
+    with SessionFactory() as db:
+        try:
+            ctx = _resolve_session(raw_session, db)
+        except HTTPException:
+            return None
+        if ctx.account.kind != "human":
+            return None
+        return fleet_activity.can_view(ctx.account)
 
 
 async def prune_loop() -> None:
