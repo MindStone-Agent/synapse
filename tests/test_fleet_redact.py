@@ -173,7 +173,8 @@ def test_every_one_line_fixture_survives_a_hard_cut_through_it(case):
     from api import fleet_redact
 
     s = case["input"]
-    for k in (1, len(s) // 2, max(1, len(s) - 8)):
+    # every offset (round 6: three points missed a cut 16 characters in)
+    for k in range(1, len(s), 1 if len(s) <= 160 else 3):
         text = "," * (fleet_redact._CHUNK - k) + s + "," * 1200
         assert case["leak"] not in redact_preview(text), (case["name"], k)
 

@@ -1151,8 +1151,11 @@ def test_compose_passes_every_fleet_setting_to_the_api(monkeypatch):
         default = str(env[key]).split(":-", 1)[1].rstrip("}") if ":-" in str(env[key]) else ""
         monkeypatch.setenv(key, default)
     s = Settings()
-    assert s.fleet_activity is False and s.fleet_activity_hours == 72
-    assert s.fleet_activity_mb_per_hour == 50
+    for key in sorted(wanted):  # every compose default is the app's own default
+        name = key.removeprefix("SYNAPSE_").lower()
+        field = Settings.model_fields[name]
+        assert getattr(s, name) in (field.default, None if field.default == "" else field.default,
+                                    "" if field.default is None else field.default), key
 
 
 def test_a_subagents_calls_outlive_the_parents_turn(app_client, activity_on, monkeypatch):
@@ -1185,3 +1188,48 @@ def test_a_subagents_calls_outlive_the_parents_turn(app_client, activity_on, mon
     _post(_tls(), tok, [_ev("subagent.stopped", sid, agent_id="bg", ts=_iso(t0 + timedelta(seconds=9)))])
     build = next(c for c in _calls(sid) if c.tool_use_id == "build")
     assert build.ok is False and build.error == NOT_FINISHED
+
+
+def test_calls_of_a_lost_subagent_close_at_a_later_turn_or_the_session_end(app_client, activity_on):
+    """Round 6: a subagent whose stop was lost kept its calls open for ever.
+    A turn's end closes calls from callers that aren't running subagents (a
+    lost one is marked stopped by the first turn end, so the next one closes
+    its calls; an id with no subagent row closes at once); the session's end
+    closes everything."""
+    from api.fleet_activity import NOT_FINISHED
+
+    tok = _agent("fa-lost-sub")
+    sid = "s-" + uuid.uuid4().hex
+    t0 = _now() - timedelta(seconds=100)
+    _post(_tls(), tok, [_ev("turn.started", sid, ts=_iso(t0)),
+                        _ev("subagent.started", sid, agent_id="fg", ts=_iso(t0)),
+                        _start(sid, "fgcall", "make", agent_id="fg", ts=_iso(t0 + timedelta(seconds=1))),
+                        _start(sid, "norow", "ls", agent_id="ghost", ts=_iso(t0 + timedelta(seconds=1))),
+                        _ev("turn.ended", sid, ts=_iso(t0 + timedelta(seconds=2)))])
+    calls = {c.tool_use_id: c for c in _calls(sid)}
+    assert calls["norow"].error == NOT_FINISHED and calls["fgcall"].finished_at is None
+    _post(_tls(), tok, [_ev("turn.started", sid, ts=_iso(t0 + timedelta(seconds=3))),
+                        _ev("turn.ended", sid, ts=_iso(t0 + timedelta(seconds=4)))])
+    assert next(c for c in _calls(sid) if c.tool_use_id == "fgcall").error == NOT_FINISHED
+    sid2 = "s-" + uuid.uuid4().hex
+    _post(_tls(), tok, [_ev("subagent.started", sid2, agent_id="bg", ts=_iso(t0)),
+                        _start(sid2, "bgcall", "sleep", agent_id="bg", ts=_iso(t0 + timedelta(seconds=1))),
+                        _ev("session.ended", sid2, ts=_iso(t0 + timedelta(seconds=5)))])
+    assert next(c for c in _calls(sid2) if c.tool_use_id == "bgcall").error == NOT_FINISHED
+
+
+def test_a_subagents_stop_publishes_its_closed_calls(app_client, activity_on, monkeypatch):
+    tok = _agent("fa-stop-frame")
+    sid = "s-" + uuid.uuid4().hex
+    t0 = _now() - timedelta(seconds=30)
+    _post(_tls(), tok, [_ev("subagent.started", sid, agent_id="s1", ts=_iso(t0)),
+                        _start(sid, "s1call", "make", agent_id="s1", ts=_iso(t0 + timedelta(seconds=1)))])
+    viewer = _viewer(app_client, "fa-stop-frame-viewer", monkeypatch)
+    with viewer.websocket_connect("/v1/fleet/ws") as ws:
+        ws.receive_json()
+        _post(_tls(), tok, [_ev("subagent.stopped", sid, agent_id="s1", ts=_iso(t0 + timedelta(seconds=5)))])
+        for _ in range(10):
+            f = ws.receive_json()
+            if f["type"] == "fleet.call" and f["call"].get("status") == "error":
+                break
+        assert f["type"] == "fleet.call" and f["call"]["status"] == "error"
