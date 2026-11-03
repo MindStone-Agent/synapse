@@ -273,3 +273,58 @@ def test_a_fragment_after_a_marker_is_redacted():
     assert _remnants("[REDACTED-HIGH-ENTROPY]Zx9Yw8Vu7Ts6 rest") == \
         "[REDACTED-HIGH-ENTROPY][REDACTED-SECRET] rest"
     assert _remnants("password=[REDACTED-SECRET] next") == "password=[REDACTED-SECRET] next"
+
+
+def _repeat_value(case):
+    """The secret as a later bare repeat would carry it (echo $TOKEN, a second
+    .env line): the whole token around the fixture's leak; a flag's value
+    without the flag; a multi-word value as the rest of its line."""
+    inp, leak = case["input"], case["leak"]
+    if " " in leak:
+        line = next(x for x in inp.split("\n") if leak in x)
+        return line.split(":", 1)[-1].split("=", 1)[-1].strip()
+    delim = " \t\n\"',{}()[]<>\\|;"
+    i = inp.find(leak)
+    s, e = i, i + len(leak)
+    while s > 0 and inp[s - 1] not in delim:
+        s -= 1
+    while e < len(inp) and inp[e] not in delim:
+        e += 1
+    value = inp[s:e]
+    return value[2:] if value.startswith("-p") and len(value) > 8 else value
+
+
+@pytest.mark.parametrize("case", FIXTURES["secret"], ids=lambda c: c["name"])
+def test_a_bare_repeat_of_a_redacted_secret_is_redacted_too(case):
+    """Hearth's blocker (round 5, from Plumb's test): once a value is found by
+    its context, a later bare repeat of it goes too. Values under 6
+    characters or plain lowercase words aren't propagated (the scrubber's own
+    rule), so those fixtures are skipped."""
+    from api.vendor.scrubber import _propagatable
+
+    value = _repeat_value(case)
+    if len(value) < 6 or not _propagatable(value):
+        pytest.skip(f"not propagated by design: {value!r}")
+    out = redact_preview(case["input"] + "\nlater: " + value)
+    assert case["leak"] not in out, value
+
+
+@pytest.mark.parametrize("fmt", ["awk", "nl", "short last line"])
+def test_a_truncated_key_with_awk_or_nl_numbers(fmt):
+    """Plumb, round 4: line numbers followed by a space (awk NR, nl -s' ')
+    and a last line under 20 characters."""
+    lines = KEY_LINES[:6] + (["Ab12cD"] if fmt == "short last line" else [])
+    if fmt == "awk":
+        body = "\n".join(f"{i + 2} {x}" for i, x in enumerate(lines))
+    elif fmt == "nl":
+        body = "\n".join(f"{i + 2:6d} {x}" for i, x in enumerate(lines))
+    else:
+        body = "\n".join(lines)
+    out = redact_preview("-----BEGIN PRIVATE KEY-----\n" + body + "\nDone now\n")
+    assert not [x for x in lines if x[:8] in out] and "Done now" in out
+
+
+def test_a_repeat_without_padding_or_its_cookie_name_is_redacted():
+    out = redact_preview('kind: Secret\ndata:\n  k: c2VjcmV0dmFsdWU=\nlater c2VjcmV0dmFsdWU here\n'
+                         "Cookie: sid=AbC123xyz987; theme=dark\nthen AbC123xyz987 again")
+    assert "c2VjcmV0dmFsdWU" not in out and "AbC123xyz987" not in out
