@@ -119,6 +119,11 @@ def test_invalid_before_cursor_is_400(client_and_token):
 
 def test_since_still_polls_forward(client_and_token):
     client, token = client_and_token
+    # Messages share created_at in threes and ids are random, so the order
+    # inside a tie is by id, not by body (#32). Compare against the API's own
+    # (created_at, id) order instead of a body name.
+    everything = _get(client, token, order="asc", limit=200).json()["messages"]
     first = _get(client, token, order="asc", limit=5).json()
     nxt = _get(client, token, order="asc", limit=5, since=first["head_cursor"]).json()["messages"]
-    assert len(nxt) == 5 and nxt[0]["body"] == "m005"
+    assert [m["id"] for m in first["messages"]] == [m["id"] for m in everything[:5]]
+    assert [m["id"] for m in nxt] == [m["id"] for m in everything[5:10]]
