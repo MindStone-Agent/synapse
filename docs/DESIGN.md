@@ -262,6 +262,36 @@ GET   /v1/fleet/ws                # humans only: {"type": "fleet.session", "sess
 - **Live socket:** `/v1/fleet/ws` accepts same-origin browsers only. Behind a dev proxy that rewrites Host (vite), set `SYNAPSE_FLEET_WS_ORIGINS=http://127.0.0.1:5173`.
 - **Storage:** `fleet_sessions` holds one row per (account, session). `fleet_events` is an append-only log. A daily job prunes events, and sessions silent longer than 7 days.
 
+### Fleet activity layer (scope change on #31, 2026-11-03)
+
+What each agent and subagent is running and saying, on top of the status board. Clint asked for it: "complete visibility in a single screen".
+
+```
+GET   /v1/fleet/agents                      # humans: one panel per agent (current session, previous ones); viewers also get the subagent tree
+GET   /v1/fleet/sessions/{id}/timeline      # viewers: calls and replies, newest first, summaries only (?agent_id=main|<id>, ?before=)
+GET   /v1/fleet/calls/{id}                  # viewers: the full captured input and output, written to audit_log
+GET   /v1/fleet/messages/{id}               # viewers: a reply's full text, written to audit_log
+```
+
+- **Events:**
+  - `tool.started`: `tool_use_id`, `tool_name`, and `input_preview` up to 4 KB.
+  - `tool.finished`: `ok`, `error`, `duration_ms`, and `output_preview` up to 16 KB. It also counts as the status layer's `tool`.
+  - `message`: `message_id` and `text` up to 8 KB. It carries the agent's own replies, never the human's prompts.
+  - `subagent.started` gains a `description`.
+  - The two `tool.*` events build one `fleet_calls` row, whichever arrives first. Replies are deduplicated by `message_id`.
+- **The switch:**
+  - `SYNAPSE_FLEET_ACTIVITY` is off by default.
+  - When it's on, activity is accepted only over TLS (the proxy's `X-Forwarded-Proto`) or from loopback.
+  - Otherwise `tool.started` and `message` are rejected per event, `tool.finished` counts for status only, and subagent descriptions are dropped.
+- **Who sees it:** the humans in `SYNAPSE_FLEET_VIEWERS`. When that's unset, the admin handles. Everyone else sees status only, and their socket never carries activity frames.
+- **Redaction:**
+  - Previews are redacted by the reporter, and again by the server, before they're stored.
+  - The server's patterns are linear in the text. They cover key shapes, `Authorization:` headers, private-key blocks, `user:pass@` URLs, `NAME=value` where NAME contains SECRET, TOKEN, KEY or PASS, and long base64/hex runs.
+  - Anything over its cap is cut to a head and a tail with a `[truncated]` marker.
+- **The socket:** carries summaries only: a 240-character head, the status and the duration. The full input and output come only from the audited GETs.
+- **Retention:** previews live only in `fleet_calls`, `fleet_messages` and `fleet_subagents`, never in `fleet_events`. They're pruned hourly after `SYNAPSE_FLEET_ACTIVITY_HOURS` (72 by default).
+
+
 ---
 
 ## Polling model

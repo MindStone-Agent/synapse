@@ -38,6 +38,15 @@ class Settings(BaseSettings):
     # and SYNAPSE_BASE_URL are always allowed.
     fleet_ws_origins: str = Field(default="")
 
+    # Fleet activity layer (#31 scope change): tool calls, their output, and
+    # the agents' replies. Off by default. When on, it's accepted only over
+    # TLS (X-Forwarded-Proto https from the proxy) or from loopback.
+    fleet_activity: bool = Field(default=False)
+    # Humans who can read activity, comma-separated. Empty means the admin
+    # handles (SYNAPSE_ADMIN_HANDLES).
+    fleet_viewers: str = Field(default="")
+    fleet_activity_hours: int = Field(default=72, ge=1, le=24 * 30)
+
     # Logging
     log_level: str = Field(default="info")
 

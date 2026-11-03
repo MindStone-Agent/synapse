@@ -16,6 +16,8 @@ import json
 import logging
 import math
 import time
+import uuid
+from datetime import datetime
 from urllib.parse import urlsplit
 
 from fastapi import (
@@ -32,10 +34,11 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
-from api import fleet
+from api import fleet, fleet_activity
 from api.auth.dependency import SESSION_COOKIE_NAME, AuthContext, _resolve_session, get_current_auth
 from api.config import get_settings
 from api.db import SessionFactory, get_session
+from api.models import FleetCall, FleetMessage
 from api.realtime import hub
 
 log = logging.getLogger(__name__)
@@ -75,8 +78,43 @@ async def _read_capped(request: Request) -> bytes:
 
 def _ingest_and_cards(account_id, events, now):  # type: ignore[no-untyped-def]
     with SessionFactory() as db:
-        ids, rejected = fleet.ingest(db, account_id, events, now)
-        return fleet.cards_for(db, ids, fleet.now_utc()), rejected
+        ids, rejected, frames = fleet.ingest(db, account_id, events, now)
+        return fleet.cards_for(db, ids, fleet.now_utc()), rejected, frames
+
+
+LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+def activity_transport(request: Request) -> str | None:
+    """Why activity can't be accepted on this request, or None if it can.
+
+    Activity carries commands and their output, so it needs the server switch
+    and either TLS or loopback. Behind the proxy, uvicorn runs with
+    --proxy-headers, so the scheme and client here are the ones the proxy saw
+    (only the proxy can reach the API container)."""
+    if not get_settings().fleet_activity:
+        return "activity is off on this server (SYNAPSE_FLEET_ACTIVITY)"
+    client = request.client.host if request.client else ""
+    if request.url.scheme == "https" or client in LOOPBACK:
+        return None
+    return "activity needs TLS or loopback"
+
+
+def _gate_activity(ev: fleet.CleanEvent, refused: str | None) -> fleet.CleanEvent | str:
+    """With activity refused, a tool.finished still counts for status (as the
+    old `tool` event); a reply or a call's start is rejected; a subagent's
+    description is dropped."""
+    if refused is None:
+        return ev
+    if ev.type == "tool.finished":
+        name = ev.payload.get("tool_name")
+        ev.type, ev.payload = "tool", ({"tool_name": name} if name else {})
+        return ev
+    if ev.type in ("tool.started", "message"):
+        return refused
+    if ev.type == "subagent.started":
+        ev.payload.pop("description", None)
+    return ev
 
 
 @router.post("/events", status_code=202)
@@ -100,20 +138,27 @@ async def post_events(request: Request, ctx: AuthContext = Depends(require_agent
         raise HTTPException(status_code=413, detail="At most 100 events per request")
 
     now = fleet.now_utc()
+    refused_activity = activity_transport(request)
     valid: list[tuple[int, fleet.CleanEvent]] = []
     rejected: list[dict[str, object]] = []
     for i, item in enumerate(items):
         result = fleet.clean_event(item, now)
+        if not isinstance(result, str):
+            result = _gate_activity(result, refused_activity)
         if isinstance(result, str):
             rejected.append({"index": i, "reason": result})
         else:
             valid.append((i, result))
 
     if valid:
-        cards, refused = await run_in_threadpool(_ingest_and_cards, ctx.account.id, valid, now)
+        cards, refused, frames = await run_in_threadpool(
+            _ingest_and_cards, ctx.account.id, valid, now
+        )
         rejected = sorted(rejected + refused, key=lambda r: r["index"])  # type: ignore[arg-type, return-value]
         for c in cards:
             hub.publish(fleet.FLEET_HUB_KEY, {"type": "fleet.session", "session": c})
+        for f in frames:
+            hub.publish(fleet_activity.FLEET_ACTIVITY_HUB_KEY, {**f, "handle": ctx.account.handle})
     return JSONResponse(
         {"accepted": len(items) - len(rejected), "rejected": rejected}, status_code=202
     )
@@ -133,6 +178,112 @@ def list_sessions(
         "stale_after_s": int(fleet.STALE_AFTER.total_seconds()),
         "needs_you_stale_after_s": int(fleet.NEEDS_YOU_STALE_AFTER.total_seconds()),
     }
+
+
+def _viewer(ctx: AuthContext) -> AuthContext:
+    if not fleet_activity.can_view(ctx.account):
+        raise HTTPException(status_code=403, detail="Not a fleet activity viewer")
+    return ctx
+
+
+def require_viewer(ctx: AuthContext = Depends(require_human)) -> AuthContext:
+    return _viewer(ctx)
+
+
+@router.get("/agents")
+def list_agents(
+    ctx: AuthContext = Depends(require_human),
+    db: Session = Depends(get_session),
+) -> dict[str, object]:
+    """One panel per agent: its current session (the latest live one, else the
+    latest), the others as previous sessions, and for activity viewers the
+    current session's subagent tree."""
+    now = fleet.now_utc()
+    viewer = fleet_activity.can_view(ctx.account)
+    by_handle: dict[str, list[dict[str, object]]] = {}
+    for c in fleet.board(db, now, include_ended=True):
+        by_handle.setdefault(str(c["handle"]), []).append(c)
+    panels = []
+    for handle, cards in sorted(by_handle.items()):
+        live = [c for c in cards if c["state"] not in ("ended", "stale")]
+        current = (live or cards)[0]  # board order is newest first
+        panel: dict[str, object] = {
+            "handle": handle,
+            "display_name": current["display_name"],
+            "current": current,
+            "previous": [c for c in cards if c["id"] != current["id"]],
+        }
+        if viewer:
+            s = fleet_activity.session_row(db, uuid.UUID(str(current["id"])))
+            panel["subagents"] = fleet_activity.subagents(db, s) if s else []
+        panels.append(panel)
+    return {
+        "agents": panels,
+        "activity": viewer,
+        "dm_slugs": fleet.dm_slugs(db, ctx.account.id),
+        "now": fleet.iso(now),
+        "stale_after_s": int(fleet.STALE_AFTER.total_seconds()),
+        "needs_you_stale_after_s": int(fleet.NEEDS_YOU_STALE_AFTER.total_seconds()),
+    }
+
+
+def _uuid_or_404(v: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(v)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Not found") from None
+
+
+@router.get("/sessions/{row_id}/timeline")
+def session_timeline(
+    row_id: str,
+    agent_id: str | None = Query(default=None, max_length=128),
+    before: str | None = Query(default=None, max_length=64),
+    limit: int = Query(default=100, ge=1, le=500),
+    ctx: AuthContext = Depends(require_viewer),
+    db: Session = Depends(get_session),
+) -> dict[str, object]:
+    """Calls and replies for a session, newest first. Summaries only: the full
+    input and output come from GET /v1/fleet/calls/{id}, which is audited."""
+    s = fleet_activity.session_row(db, _uuid_or_404(row_id))
+    if s is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    cursor = None
+    if before:
+        try:
+            cursor = fleet.aware(datetime.fromisoformat(before.replace("Z", "+00:00")))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Bad `before`") from None
+    return fleet_activity.timeline(db, s, agent_id, cursor, limit)
+
+
+@router.get("/calls/{call_id}")
+def get_call(
+    call_id: str,
+    ctx: AuthContext = Depends(require_viewer),
+    db: Session = Depends(get_session),
+) -> dict[str, object]:
+    """The full captured input and output of one call. Every read is audited."""
+    c = db.get(FleetCall, _uuid_or_404(call_id))
+    if c is None or fleet.aware(c.at) < fleet.now_utc() - fleet_activity.retention():
+        raise HTTPException(status_code=404, detail="Not found")
+    fleet_activity.audit_expand(db, ctx.account.id, "call", c.id,
+                                {"session_id": c.session_id, "tool_name": c.tool_name})
+    return fleet_activity.call_full(c)
+
+
+@router.get("/messages/{message_id}")
+def get_message(
+    message_id: str,
+    ctx: AuthContext = Depends(require_viewer),
+    db: Session = Depends(get_session),
+) -> dict[str, object]:
+    """The full text of one reply. Every read is audited."""
+    m = db.get(FleetMessage, _uuid_or_404(message_id))
+    if m is None or fleet.aware(m.at) < fleet.now_utc() - fleet_activity.retention():
+        raise HTTPException(status_code=404, detail="Not found")
+    fleet_activity.audit_expand(db, ctx.account.id, "message", m.id, {"session_id": m.session_id})
+    return {**fleet_activity.message_summary(m), "text": m.text, "truncated": m.truncated}
 
 
 @router.get("/needs-you")
@@ -186,22 +337,31 @@ async def fleet_stream(websocket: WebSocket) -> None:
         if ctx.account.kind != "human":
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="humans only")
             return
+        viewer = fleet_activity.can_view(ctx.account)
     finally:
         db.close()
 
     await websocket.accept()
     queue = await hub.subscribe(fleet.FLEET_HUB_KEY)
-    await websocket.send_json({"type": "hello", "channel": "fleet"})
+    # Activity frames (summaries, never full output) go only to viewers.
+    activity_q = await hub.subscribe(fleet_activity.FLEET_ACTIVITY_HUB_KEY) if viewer else None
+    await websocket.send_json({"type": "hello", "channel": "fleet", "activity": viewer})
 
     async def pump() -> None:
         while True:
             await websocket.send_json(await queue.get())
+
+    async def pump_activity() -> None:
+        while True:
+            await websocket.send_json(await activity_q.get())  # type: ignore[union-attr]
 
     async def drain() -> None:
         while True:
             await websocket.receive_text()
 
     tasks = {asyncio.create_task(pump()), asyncio.create_task(drain())}
+    if activity_q is not None:
+        tasks.add(asyncio.create_task(pump_activity()))
     try:
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for t in pending:
@@ -212,6 +372,8 @@ async def fleet_stream(websocket: WebSocket) -> None:
                 log.warning("fleet ws task error: %r", exc)
     finally:
         await hub.unsubscribe(fleet.FLEET_HUB_KEY, queue)
+        if activity_q is not None:
+            await hub.unsubscribe(fleet_activity.FLEET_ACTIVITY_HUB_KEY, activity_q)
         try:
             await websocket.close()
         except Exception:
@@ -219,16 +381,28 @@ async def fleet_stream(websocket: WebSocket) -> None:
 
 
 async def prune_loop() -> None:
-    """Daily: drop raw events and silent session rows older than 7 days. Runs
-    once at startup too."""
+    """Hourly: activity past its retention (72 h by default). Daily: raw events
+    and silent session rows older than 7 days. Both run once at startup too."""
+    hour = 0
     while True:
         try:
-            n_ev, n_s = await asyncio.to_thread(_prune_once)
-            if n_ev or n_s:
-                log.info("fleet: pruned %d events and %d sessions older than 7 days", n_ev, n_s)
+            n_act = await asyncio.to_thread(_prune_activity)
+            if n_act:
+                log.info("fleet: pruned %d activity rows past retention", n_act)
+            if hour % 24 == 0:
+                n_ev, n_s = await asyncio.to_thread(_prune_once)
+                if n_ev or n_s:
+                    log.info("fleet: pruned %d events and %d sessions older than 7 days",
+                             n_ev, n_s)
         except Exception:
-            log.exception("fleet: prune failed; will retry tomorrow")
-        await asyncio.sleep(24 * 3600)
+            log.exception("fleet: prune failed; will retry next hour")
+        hour += 1
+        await asyncio.sleep(3600)
+
+
+def _prune_activity() -> int:
+    with SessionFactory() as db:
+        return fleet_activity.prune(db)
 
 
 def _prune_once() -> tuple[int, int]:

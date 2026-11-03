@@ -462,7 +462,8 @@ def test_ws_streams_cards_to_humans_only(app_client):
     human = _login(app_client, "fl-h11")
     sid = "s-" + uuid.uuid4().hex
     with human.websocket_connect("/v1/fleet/ws") as ws:
-        assert ws.receive_json() == {"type": "hello", "channel": "fleet"}
+        hello = ws.receive_json()
+        assert (hello["type"], hello["channel"]) == ("hello", "fleet")
         assert _post(app_client, tok, [_ev("turn.started", sid)]).status_code == 202
         for _ in range(20):
             msg = ws.receive_json()
@@ -950,7 +951,7 @@ def test_integrity_error_retry_reads_the_winning_row(app_client, monkeypatch):
     now = fleet.now_utc()
     with SessionFactory() as db:
         ev = fleet.clean_event(_ev("turn.started", sid), now)
-        ids, rejected = fleet.ingest(db, acc_id, [(0, ev)], now)
+        ids, rejected, _ = fleet.ingest(db, acc_id, [(0, ev)], now)
     assert len(ids) == 1 and not rejected
     with SessionFactory() as db:
         rows = db.query(FleetSession).filter_by(session_id=sid).all()

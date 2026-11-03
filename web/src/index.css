@@ -155,3 +155,19 @@ body::before {
   );
   opacity: 0.45;
 }
+
+/* Fleet: a running tool call's spinner. */
+.fleet-spin {
+  display: inline-block;
+  animation: fleet-spin 1s linear infinite;
+}
+@keyframes fleet-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fleet-spin {
+    animation: none;
+  }
+}

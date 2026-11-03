@@ -138,21 +138,37 @@ def _integer(lo: int, hi: int) -> Callable[[Any], int | None]:
     return clean
 
 
-# Defence in depth for the two free-text fields: the reporter redacts first,
-# this catches the obvious shapes it might miss. The generic rule needs a
-# 32-character run of letters and digits (base64 or hex, no - / _), with both,
-# so kebab-case names, paths, UUIDs and test_names_like_this survive. "pass:"
-# needs an 8-character value, so "make tests pass: fix" survives too.
+# Defence in depth for free text (task subjects, cwd names, and the activity
+# previews): the reporter redacts first, this catches the obvious shapes it
+# might miss. The generic rule needs a 32-character run of letters and digits
+# (base64 or hex, no - / _), with both, so kebab-case names, paths, UUIDs and
+# test_names_like_this survive. "pass:" needs an 8-character value, so "make
+# tests pass: fix" survives too. Every pattern is linear in the text (bounded
+# repeats where a pattern could otherwise rescan a long run), which matters
+# for 16 KB tool output.
 _SECRETISH = re.compile(
     r"(?i)(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
     r"|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
-    r"|sk_(?:live|test)_[A-Za-z0-9]{8,}|[a-z][a-z0-9+.-]*://[^\s:/@]+:[^\s@]+@"
+    r"|sk_(?:live|test)_[A-Za-z0-9]{8,}|\b[a-z][a-z0-9+.-]{0,15}://[^\s:/@]{1,256}:[^\s@]{1,256}@"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
+    r"|\bauthorization\s*:\s*\S+(?:[ \t]+\S+)?"
     r"|bearer\s+\S{16,}"
     r"|\b(?:password|passwd|pwd|secret|token|api[_-]?key)\s*=\s*\S+"
     r"|\b(?:password|passwd|pwd|pass|secret|token|api[_-]?key)\s*:\s*\S{8,}"
-    r"|(?=[A-Za-z0-9+=]*[0-9])(?=[A-Za-z0-9+=]*[A-Za-z])[A-Za-z0-9+=]{32,})"
+    r"|\b(?-i:[A-Z0-9_]{0,64}(?:SECRET|TOKEN|KEY|PASS)[A-Z0-9_]{0,64})\s*=\s*\S+)"
 )
+_LONG_RUN = re.compile(r"[A-Za-z0-9+=]{32,}")
+_HAS_DIGIT = re.compile(r"[0-9]")
+_HAS_ALPHA = re.compile(r"[A-Za-z]")
+
+
+def redact(v: str) -> str:
+    v = _SECRETISH.sub("[redacted]", v)
+    return _LONG_RUN.sub(
+        lambda m: "[redacted]" if _HAS_DIGIT.search(m[0]) and _HAS_ALPHA.search(m[0]) else m[0],
+        v,
+    )
 
 
 def _redacted(limit: int) -> Callable[[Any], str | None]:
@@ -162,9 +178,48 @@ def _redacted(limit: int) -> Callable[[Any], str | None]:
         v = text(v)
         if v is None:
             return None
-        return _SECRETISH.sub("[redacted]", v)[:limit] or None
+        return redact(v)[:limit] or None
 
     return clean
+
+
+TRUNCATED = "\n… [truncated] …\n"
+
+
+def _plain_keep_lines(v: str) -> str:
+    """Like _plain, but keeps newlines and tabs: previews are multi-line."""
+    return "".join(
+        ch if ch in "\n\t" or unicodedata.category(ch) != "Cc" else " "
+        for ch in v
+        if unicodedata.category(ch) not in ("Cf", "Cs", "Co", "Cn")
+    )
+
+
+def _preview(limit: int) -> Callable[[Any], str | None]:
+    """Activity text (a command, a diff summary, tool output, a reply): redacted,
+    then cut to `limit` as head and tail with a marker. Raw input is cut to
+    twice the limit first, so redaction never runs over a huge string."""
+
+    def clean(v: Any) -> str | None:
+        if not isinstance(v, str) or not v:
+            return None
+        if len(v) > limit * 2:
+            v = v[:limit] + TRUNCATED + v[-limit:]
+        v = redact(_plain_keep_lines(v))
+        if len(v) > limit:
+            keep = limit - len(TRUNCATED)
+            v = v[: keep * 3 // 4] + TRUNCATED + v[-(keep - keep * 3 // 4):]
+        return v or None
+
+    return clean
+
+
+def _flag(v: Any) -> bool | None:
+    return v if isinstance(v, bool) else None
+
+
+PREVIEW_FIELDS = frozenset({"input_preview", "output_preview", "text", "error", "description"})
+ACTIVITY_TYPES = frozenset({"tool.started", "tool.finished", "message"})
 
 
 def _basename(limit: int) -> Callable[[Any], str | None]:
@@ -205,7 +260,27 @@ PAYLOAD_FIELDS: dict[str, dict[str, Callable[[Any], Any]]] = {
         "permission_mode": _word,
     },
     "tool": {"tool_name": _name},
-    "subagent.started": {"agent_type": _name},
+    # Activity layer (#31 scope change). Previews are free text, redacted here
+    # and by the reporter; they never go into fleet_events.
+    "tool.started": {
+        "tool_use_id": _id,
+        "tool_name": _name,
+        "input_preview": _preview(4096),
+        "input_truncated": _flag,
+    },
+    "tool.finished": {
+        "tool_use_id": _id,
+        "tool_name": _name,
+        "ok": _flag,
+        "error": _redacted(500),
+        "duration_ms": _integer(0, 86_400_000),
+        "input_preview": _preview(4096),
+        "input_truncated": _flag,
+        "output_preview": _preview(16384),
+        "output_truncated": _flag,
+    },
+    "message": {"message_id": _id, "text": _preview(8192), "truncated": _flag},
+    "subagent.started": {"agent_type": _name, "description": _redacted(240)},
     "subagent.stopped": {"agent_type": _name},
     "task.created": {"task_id": _id, "subject": _redacted(120)},
     "task.completed": {"task_id": _id, "subject": _redacted(120)},
@@ -366,7 +441,7 @@ def apply_event(s: FleetSession, ev: CleanEvent) -> None:
             # Self-healing (Hearth's call on #31): a subagent.stopped lost to a
             # 429 or a crash leaves a count that a turn's end clears.
             s.open_subagents, s.subagents_anon, s.subagents_open = [], 0, 0
-    elif t == "tool":
+    elif t in ("tool", "tool.started", "tool.finished"):
         if "tool_name" in p and _newer(ev.ts, s.tool_at):
             s.last_tool, s.tool_at = p["tool_name"], ev.ts
         _set_state(s, "working", ev.ts)
@@ -396,7 +471,7 @@ def apply_event(s: FleetSession, ev: CleanEvent) -> None:
                 if name in p:
                     setattr(s, name, p[name])
             s.status_at = ev.ts
-    # "compact" only refreshes last_event_at.
+    # "compact" and "message" only refresh last_event_at.
 
 
 def _live_clause(now: datetime):  # type: ignore[no-untyped-def]
@@ -437,12 +512,13 @@ def _live_count(db: Session, account_id: uuid.UUID, now: datetime) -> int:
 
 def ingest(
     db: Session, account_id: uuid.UUID, events: list[tuple[int, CleanEvent]], now: datetime
-) -> tuple[list[uuid.UUID], list[dict[str, Any]]]:
+) -> tuple[list[uuid.UUID], list[dict[str, Any]], list[dict[str, Any]]]:
     """Apply a batch for one account in one transaction.
 
     `events` pairs each event with its index in the request. Returns the touched
-    session row ids and the per-event rejections. The account comes from the
-    caller's token; nothing in an event can change it.
+    session row ids, the per-event rejections, and the activity frames to
+    publish (summaries only). The account comes from the caller's token;
+    nothing in an event can change it.
     """
     with _INGEST_LOCK:
         for attempt in range(2):
@@ -454,14 +530,17 @@ def ingest(
                 db.rollback()
                 if attempt:
                     raise
-    return [], []
+    return [], [], []
 
 
 TOO_MANY = "too many live sessions for this agent"
 
 
 def _ingest_once(db, account_id, events, now):  # type: ignore[no-untyped-def]
+    from api import fleet_activity
+
     rejected: list[dict[str, Any]] = []
+    recorded: list[Any] = []
     # Lock every row this batch touches up front, in one sorted query, so two
     # batches can't take the same rows in opposite orders (a Postgres deadlock
     # once there's more than one worker).
@@ -496,6 +575,7 @@ def _ingest_once(db, account_id, events, now):  # type: ignore[no-untyped-def]
                 apply_event(s, ev)
                 if not _is_live(s, now):
                     live -= 1
+            recorded.extend(fleet_activity.record(db, account_id, s, ev))
         else:
             if live >= cap:
                 rejected.append({"index": index, "reason": TOO_MANY})
@@ -518,6 +598,7 @@ def _ingest_once(db, account_id, events, now):  # type: ignore[no-untyped-def]
             rows[ev.session_id] = touched[ev.session_id] = s
             apply_event(s, ev)
             live += 1 if _is_live(s, now) else 0
+            recorded.extend(fleet_activity.record(db, account_id, s, ev))
         db.add(
             FleetEvent(
                 account_id=account_id,
@@ -529,11 +610,13 @@ def _ingest_once(db, account_id, events, now):  # type: ignore[no-untyped-def]
                 harness=ev.harness,
                 agent_id=ev.agent_id,
                 parent_agent_id=ev.parent_agent_id,
-                payload=ev.payload,
+                # The raw log keeps ids and flags; previews live only in the
+                # 72 h activity tables.
+                payload={k: v for k, v in ev.payload.items() if k not in PREVIEW_FIELDS},
             )
         )
     db.commit()
-    return [s.id for s in touched.values()], rejected
+    return [s.id for s in touched.values()], rejected, fleet_activity.frames(recorded)
 
 
 def prune(db: Session, now: datetime | None = None) -> tuple[int, int]:
