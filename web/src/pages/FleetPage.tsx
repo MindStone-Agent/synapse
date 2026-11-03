@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ago, shownState, useFleet, type FleetCard, type FleetState } from '../lib/fleet'
+import { parseTimestamp } from '../lib/format'
 
 /**
  * Fleet (synapse#31, Phase 0): a read-only board of every reporting agent
@@ -86,8 +87,18 @@ function DmLink({ handle, dm }: { handle: string; dm: string | undefined }) {
   )
 }
 
-function SessionCard({ c, now, dm }: { c: FleetCard; now: number; dm: string | undefined }) {
-  const state = shownState(c, now)
+function SessionCard({
+  c,
+  now,
+  dm,
+  staleAfterMs,
+}: {
+  c: FleetCard
+  now: number
+  dm: string | undefined
+  staleAfterMs: number
+}) {
+  const state = shownState(c, now, staleAfterMs)
   const where = [c.machine, c.harness].filter(Boolean).join(' · ')
   return (
     <article
@@ -168,13 +179,13 @@ function SessionCard({ c, now, dm }: { c: FleetCard; now: number; dm: string | u
 
 export function FleetPage() {
   const [includeEnded, setIncludeEnded] = useState(false)
-  const { board, live, now } = useFleet(includeEnded)
+  const { board, live, now, staleAfterMs } = useFleet(includeEnded)
   const sessions = board.data?.sessions ?? []
   const dms = board.data?.dm_slugs ?? {}
 
   const waiting = sessions
-    .filter((c) => shownState(c, now) === 'needs_you')
-    .sort((a, b) => (a.waiting_since ?? '').localeCompare(b.waiting_since ?? ''))
+    .filter((c) => shownState(c, now, staleAfterMs) === 'needs_you')
+    .sort((a, b) => parseTimestamp(a.waiting_since ?? '').getTime() - parseTimestamp(b.waiting_since ?? '').getTime())
 
   const groups = new Map<string, FleetCard[]>()
   for (const c of sessions) {
@@ -272,7 +283,7 @@ export function FleetPage() {
             </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
               {cards.map((c) => (
-                <SessionCard key={c.id} c={c} now={now} dm={dms[c.handle]} />
+                <SessionCard key={c.id} c={c} now={now} dm={dms[c.handle]} staleAfterMs={staleAfterMs} />
               ))}
             </div>
           </div>

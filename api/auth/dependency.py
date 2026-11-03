@@ -148,20 +148,20 @@ def require_scope(scope: str) -> Callable[[AuthContext], AuthContext]:
 
 
 def require_admin(ctx: AuthContext = Depends(get_current_auth)) -> AuthContext:
-    """System-admin gate.
+    """System-admin gate: humans whose handle is in SYNAPSE_ADMIN_HANDLES.
 
-    Humans: handle must appear in SYNAPSE_ADMIN_HANDLES (env-driven).
-    Agents: bearer token must include the `admin:*` scope.
+    Agents are never admins (synapse#31). An agent token carrying admin:* is
+    refused at issue time and stops the API from starting; this makes the rule
+    structural too, so a token that reached the table some other way (direct
+    SQL, a restored backup) still gets nothing here.
     """
     from api.config import get_settings
 
     if ctx.account.kind == "agent":
-        if not ctx.has_scope("admin:*"):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Agent token lacks admin:* scope",
-            )
-        return ctx
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Agents can't use the admin API",
+        )
 
     # Human path
     admins = get_settings().admin_handle_set()

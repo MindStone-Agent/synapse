@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import time
+from urllib.parse import urlsplit
 
 from fastapi import (
     APIRouter,
@@ -32,6 +33,7 @@ from sqlalchemy.orm import Session
 
 from api import fleet
 from api.auth.dependency import SESSION_COOKIE_NAME, AuthContext, _resolve_session, get_current_auth
+from api.config import get_settings
 from api.db import SessionFactory, get_session
 from api.realtime import hub
 
@@ -70,10 +72,10 @@ async def _read_capped(request: Request) -> bytes:
     return bytes(buf)
 
 
-def _ingest_and_cards(account_id, events):  # type: ignore[no-untyped-def]
+def _ingest_and_cards(account_id, events, now):  # type: ignore[no-untyped-def]
     with SessionFactory() as db:
-        ids = fleet.ingest(db, account_id, events)
-        return fleet.cards_for(db, ids, fleet.now_utc())
+        ids, rejected = fleet.ingest(db, account_id, events, now)
+        return fleet.cards_for(db, ids, fleet.now_utc()), rejected
 
 
 @router.post("/events", status_code=202)
@@ -87,7 +89,7 @@ async def post_events(request: Request, ctx: AuthContext = Depends(require_agent
     raw = await _read_capped(request)
     try:
         body = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         raise HTTPException(status_code=400, detail="Body must be JSON") from None
     if not isinstance(body, dict) or not isinstance(body.get("events"), list):
         raise HTTPException(status_code=400, detail='Body must be {"events": [...]}')
@@ -96,20 +98,23 @@ async def post_events(request: Request, ctx: AuthContext = Depends(require_agent
         raise HTTPException(status_code=413, detail="At most 100 events per request")
 
     now = fleet.now_utc()
-    accepted: list[fleet.CleanEvent] = []
+    valid: list[tuple[int, fleet.CleanEvent]] = []
     rejected: list[dict[str, object]] = []
     for i, item in enumerate(items):
         result = fleet.clean_event(item, now)
         if isinstance(result, str):
             rejected.append({"index": i, "reason": result})
         else:
-            accepted.append(result)
+            valid.append((i, result))
 
-    if accepted:
-        cards = await run_in_threadpool(_ingest_and_cards, ctx.account.id, accepted)
+    if valid:
+        cards, refused = await run_in_threadpool(_ingest_and_cards, ctx.account.id, valid, now)
+        rejected = sorted(rejected + refused, key=lambda r: r["index"])  # type: ignore[arg-type, return-value]
         for c in cards:
             hub.publish(fleet.FLEET_HUB_KEY, {"type": "fleet.session", "session": c})
-    return JSONResponse({"accepted": len(accepted), "rejected": rejected}, status_code=202)
+    return JSONResponse(
+        {"accepted": len(items) - len(rejected), "rejected": rejected}, status_code=202
+    )
 
 
 @router.get("/sessions")
@@ -122,7 +127,7 @@ def list_sessions(
     return {
         "sessions": fleet.board(db, now, include_ended=include == "ended"),
         "dm_slugs": fleet.dm_slugs(db, ctx.account.id),
-        "now": now.isoformat().replace("+00:00", "Z"),
+        "now": fleet.iso(now),
         "stale_after_s": int(fleet.STALE_AFTER.total_seconds()),
     }
 
@@ -135,8 +140,35 @@ def list_needs_you(
     return {"sessions": fleet.needs_you(db, fleet.now_utc())}
 
 
+def origin_allowed(origin: str | None, host: str | None) -> bool:
+    """Same-origin browsers only. The session cookie is SameSite=Lax, which a
+    page on another port of the same host (or a sibling subdomain) still gets
+    to send on a WebSocket handshake, so the board checks Origin itself.
+
+    Allowed: no Origin (not a browser; it still needs the cookie), an Origin
+    whose host:port is the Host the request came in on, the configured
+    SYNAPSE_BASE_URL, or one of SYNAPSE_FLEET_WS_ORIGINS (comma-separated, for
+    a dev proxy that rewrites Host)."""
+    if origin is None:
+        return True
+    netloc = urlsplit(origin).netloc.lower()
+    if not netloc:
+        return False
+    if host and netloc == host.lower():
+        return True
+    settings = get_settings()
+    extra = settings.fleet_ws_origins.split(",")
+    allowed = {o.strip().rstrip("/").lower() for o in extra if o.strip()}
+    if settings.base_url:
+        allowed.add(settings.base_url.rstrip("/").lower())
+    return origin.rstrip("/").lower() in allowed
+
+
 @router.websocket("/ws")
 async def fleet_stream(websocket: WebSocket) -> None:
+    if not origin_allowed(websocket.headers.get("origin"), websocket.headers.get("host")):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="origin not allowed")
+        return
     raw_session = websocket.cookies.get(SESSION_COOKIE_NAME)
     if not raw_session:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="auth required")
@@ -184,17 +216,18 @@ async def fleet_stream(websocket: WebSocket) -> None:
 
 
 async def prune_loop() -> None:
-    """Daily: drop raw events older than 7 days. Runs once at startup too."""
+    """Daily: drop raw events and silent session rows older than 7 days. Runs
+    once at startup too."""
     while True:
         try:
-            n = await asyncio.to_thread(_prune_once)
-            if n:
-                log.info("fleet: pruned %d events older than 7 days", n)
+            n_ev, n_s = await asyncio.to_thread(_prune_once)
+            if n_ev or n_s:
+                log.info("fleet: pruned %d events and %d sessions older than 7 days", n_ev, n_s)
         except Exception:
             log.exception("fleet: prune failed; will retry tomorrow")
         await asyncio.sleep(24 * 3600)
 
 
-def _prune_once() -> int:
+def _prune_once() -> tuple[int, int]:
     with SessionFactory() as db:
-        return fleet.prune_events(db)
+        return fleet.prune(db)

@@ -14,7 +14,7 @@ import os
 import tempfile
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -456,21 +456,26 @@ def test_dm_slug_for_card_link(app_client):
     assert _board(human)["dm_slugs"].get("fl-a12") == "dm-fl-h12-fl-a12"
 
 
-def test_prune_drops_events_older_than_7_days(app_client):
+def test_prune_drops_old_events_and_silent_sessions(app_client):
     from api.db import SessionFactory
-    from api.fleet import prune_events
-    from api.models import FleetEvent
+    from api.fleet import prune
+    from api.models import FleetEvent, FleetSession
 
     tok = _agent("fl-a13")
-    sid = "s-" + uuid.uuid4().hex
-    _post(app_client, tok, [_ev("turn.started", sid), _ev("turn.ended", sid)])
+    sid, old_sid = "s-" + uuid.uuid4().hex, "s-" + uuid.uuid4().hex
+    _post(app_client, tok, [_ev("turn.started", sid), _ev("turn.ended", sid),
+                            _ev("turn.started", old_sid)])
     with SessionFactory() as db:
         rows = db.query(FleetEvent).filter_by(session_id=sid).all()
         rows[0].received_at = _now() - timedelta(days=8)
+        db.query(FleetSession).filter_by(session_id=old_sid).one().last_event_at = (
+            _now() - timedelta(days=8))
         db.commit()
-        assert prune_events(db) >= 1
-        left = db.query(FleetEvent).filter_by(session_id=sid).all()
-    assert len(left) == 1
+        n_ev, n_s = prune(db)
+        assert n_ev >= 1 and n_s >= 1
+        assert len(db.query(FleetEvent).filter_by(session_id=sid).all()) == 1
+        assert db.query(FleetSession).filter_by(session_id=sid).count() == 1
+        assert db.query(FleetSession).filter_by(session_id=old_sid).count() == 0
 
 
 def test_chunked_body_over_64kb_is_refused(app_client):
@@ -530,3 +535,439 @@ def test_ws_refuses_an_agent_even_with_a_session_cookie(app_client):
             ws.receive_json()
     # The REST read path refuses it too: a session cookie doesn't make an agent a human.
     assert c.get("/v1/fleet/sessions").status_code == 403
+
+
+# --- Round-1 review fixes ------------------------------------------------------
+
+
+def _clear_limit():
+    from api.routes import fleet as fleet_routes
+
+    fleet_routes.limiter._hits.clear()
+
+
+def test_concurrent_posts_do_not_lose_updates(app_client, monkeypatch):
+    """Hooks fork, so posts for one session race. Widen the read-to-write gap
+    and fire five at once: every subagent must be counted."""
+    import threading
+    import time as _time
+
+    from api import fleet
+    from api.db import SessionFactory
+
+    tok = _agent("fl-race")
+    sid = "s-" + uuid.uuid4().hex
+    _post(app_client, tok, [_ev("turn.started", sid)])
+    from api.models import Account
+
+    with SessionFactory() as db:
+        acc_id = db.query(Account).filter_by(handle="fl-race").one().id
+    real = fleet.apply_event
+
+    def slow(s, ev):
+        _time.sleep(0.05)
+        real(s, ev)
+
+    monkeypatch.setattr(fleet, "apply_event", slow)
+    now = fleet.now_utc()
+    evs = [fleet.clean_event(_ev("subagent.started", sid, agent_id=f"ag{i}"), now)
+           for i in range(5)]
+
+    def run(ev):
+        with SessionFactory() as db:
+            fleet.ingest(db, acc_id, [(0, ev)], now)
+
+    threads = [threading.Thread(target=run, args=(ev,)) for ev in evs]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    from api.models import FleetSession
+
+    with SessionFactory() as db:
+        assert db.query(FleetSession).filter_by(session_id=sid).one().subagents_open == 5
+
+
+def test_late_older_event_racing_a_prompt_keeps_needs_you(app_client, monkeypatch):
+    import threading
+    import time as _time
+
+    from api import fleet
+    from api.db import SessionFactory
+    from api.models import Account, FleetSession
+
+    tok = _agent("fl-race2")
+    sid = "s-" + uuid.uuid4().hex
+    t0 = _now() - timedelta(seconds=20)
+    _post(app_client, tok, [_ev("turn.ended", sid, ts=_iso(t0))])
+    with SessionFactory() as db:
+        acc_id = db.query(Account).filter_by(handle="fl-race2").one().id
+    real = fleet.apply_event
+
+    def slow(s, ev):
+        if ev.type == "tool":
+            _time.sleep(0.1)  # the older event reads first and writes last
+        real(s, ev)
+
+    monkeypatch.setattr(fleet, "apply_event", slow)
+    now = fleet.now_utc()
+    tool = fleet.clean_event(_ev("tool", sid, ts=_iso(t0 + timedelta(seconds=1)),
+                                 payload={"tool_name": "Read"}), now)
+    prompt = fleet.clean_event(_ev("needs_input", sid, ts=_iso(t0 + timedelta(seconds=2)),
+                                   payload={"kind": "permission_prompt"}), now)
+
+    def run(ev):
+        with SessionFactory() as db:
+            fleet.ingest(db, acc_id, [(0, ev)], now)
+
+    a = threading.Thread(target=run, args=(tool,))
+    a.start()
+    _time.sleep(0.02)
+    b = threading.Thread(target=run, args=(prompt,))
+    b.start()
+    a.join()
+    b.join()
+    with SessionFactory() as db:
+        s = db.query(FleetSession).filter_by(session_id=sid).one()
+        assert (s.state, s.needs_kind) == ("needs_you", "permission_prompt")
+
+
+def test_ts_with_an_offset_is_stored_as_utc(app_client):
+    tok = _agent("fl-tz")
+    _human("fl-htz")
+    human = _login(app_client, "fl-htz")
+    sid = "s-" + uuid.uuid4().hex
+    local = (_now() - timedelta(seconds=5)).astimezone(timezone(timedelta(hours=2)))
+    _post(app_client, tok, [_ev("needs_input", sid, ts=local.isoformat(),
+                                payload={"kind": "permission_prompt"})])
+    c = _card(human, sid)
+    last = datetime.fromisoformat(c["last_event_at"].replace("Z", "+00:00"))
+    assert abs((last - _now()).total_seconds()) < 60
+    # A UTC event a moment later is newer, so it clears the prompt.
+    _post(app_client, tok, [_ev("tool", sid, payload={"tool_name": "Read"})])
+    assert _card(human, sid)["state"] == "working"
+
+
+@pytest.mark.parametrize("bad", [
+    {"payload": {"context_pct": 10 ** 400}},
+    {"machine": "\ud800"},
+    {"payload": {"model": "x\ud800y"}},
+])
+def test_malformed_values_are_dropped_not_a_500(app_client, bad):
+    _clear_limit()
+    tok = _agent(f"fl-bad-{uuid.uuid4().hex[:6]}")
+    sid = "s-" + uuid.uuid4().hex
+    ev = _ev("status", sid)
+    for k, v in bad.items():
+        ev[k] = {**ev.get(k, {}), **v} if isinstance(v, dict) else v
+    body = json.dumps({"events": [ev, _ev("turn.started", sid)]})
+    r = app_client.post("/v1/fleet/events", content=body.encode("utf-8", "surrogatepass"),
+                        headers={"authorization": f"Bearer {tok}",
+                                 "content-type": "application/json"})
+    assert r.status_code == 202, r.text
+    assert r.json()["accepted"] == 2
+
+
+def test_deeply_nested_json_is_a_400(app_client):
+    tok = _agent("fl-nest")
+    body = "[" * 30000 + "]" * 30000
+    r = app_client.post("/v1/fleet/events", content=body.encode(),
+                        headers={"authorization": f"Bearer {tok}",
+                                 "content-type": "application/json"})
+    assert r.status_code == 400
+
+
+def test_fields_must_look_like_names_not_free_text():
+    from api.fleet import clean_event
+
+    now = _now()
+    ev = clean_event({"type": "needs_input", "session_id": "s1", "machine": "my mac; rm -rf",
+                      "agent_id": "a b c", "payload": {"kind": "please paste your password",
+                                                       "tool_name": "mcp__playwright__click"}}, now)
+    assert ev.machine is None and ev.agent_id is None
+    assert "kind" not in ev.payload and ev.payload["tool_name"] == "mcp__playwright__click"
+    ev = clean_event({"type": "task.created", "session_id": "s1",
+                      "payload": {"task_id": "write the prompt here", "subject": "x"}}, now)
+    assert "task_id" not in ev.payload
+    assert clean_event({"type": "turn.started", "session_id": "abc\n"}, now) == (
+        "session_id must be 1-128 of [A-Za-z0-9._:-]")
+    ev = clean_event({"type": "status", "session_id": "s1",
+                      "payload": {"model": "claude-opus-5-5[1m]", "permission_mode": "acceptEdits",
+                                  "context_pct": True, "cost_usd": float("nan"),
+                                  "rate_5h_pct": float("inf")}}, now)
+    assert ev.payload == {"model": "claude-opus-5-5[1m]", "permission_mode": "acceptEdits"}
+
+
+def test_all_five_session_start_sources_are_kept():
+    from api.fleet import clean_event
+
+    for src in ("startup", "resume", "clear", "compact", "fork"):
+        ev = clean_event({"type": "session.started", "session_id": "s1",
+                          "payload": {"source": src}}, _now())
+        assert ev.payload == {"source": src}
+
+
+def test_redaction_catches_secrets_and_spares_identifiers():
+    from api.fleet import clean_event
+
+    def subject(s):
+        return clean_event({"type": "task.created", "session_id": "s1",
+                            "payload": {"task_id": "t", "subject": s}}, _now()).payload["subject"]
+
+    kept = "Fix api/routes/fleet_router_handler_thing and test_ws_refuses_an_agent_even"
+    assert subject(kept) == kept
+    for secret in ("pass: hunter2hunter2", "pwd=abc", "AbCdEf0123456789AbCdEf0123456789xyz",
+                   "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4f"):
+        assert "[redacted]" in subject(f"rotate {secret} now"), secret
+    assert subject("bypass: on") == "bypass: on"
+    assert len(subject("x " * 200)) <= 120
+
+
+def test_lone_surrogate_in_free_text_is_dropped(app_client):
+    """A lone surrogate can't be stored as UTF-8; it must be stripped, not a 500."""
+    from api.db import SessionFactory
+    from api.models import FleetSession
+
+    _clear_limit()
+    tok = _agent("fl-surr")
+    sid = "s-" + uuid.uuid4().hex
+    evs = [_ev("task.created", sid, payload={"task_id": "t1", "subject": "a\ud800b"}),
+           _ev("session.started", sid, payload={"cwd_name": "dir\udfffname"})]
+    r = app_client.post("/v1/fleet/events", content=json.dumps({"events": evs}).encode(),
+                        headers={"authorization": f"Bearer {tok}",
+                                 "content-type": "application/json"})
+    assert r.status_code == 202 and r.json()["accepted"] == 2, r.text
+    with SessionFactory() as db:
+        s = db.query(FleetSession).filter_by(session_id=sid).one()
+        assert s.open_tasks == [{"task_id": "t1", "subject": "ab"}] and s.cwd_name == "dirname"
+
+
+def test_bidi_and_zero_width_characters_are_stripped():
+    from api.fleet import clean_event
+
+    ev = clean_event({"type": "task.created", "session_id": "s1",
+                      "payload": {"task_id": "t", "subject": "ok‮gnp.exe​ \x85done"}}, _now())
+    assert ev.payload["subject"] == "okgnp.exe  done"
+
+
+def test_out_of_order_subagent_and_task_events(app_client):
+    _clear_limit()
+    tok = _agent("fl-order")
+    _human("fl-horder")
+    human = _login(app_client, "fl-horder")
+    sid = "s-" + uuid.uuid4().hex
+    t0 = _now() - timedelta(seconds=30)
+    at = lambda s: _iso(t0 + timedelta(seconds=s))  # noqa: E731
+    _post(app_client, tok, [
+        _ev("subagent.stopped", sid, ts=at(2), agent_id="a1"),
+        _ev("subagent.started", sid, ts=at(1), agent_id="a1"),
+        _ev("subagent.started", sid, ts=at(3), agent_id="a2"),
+        _ev("task.completed", sid, ts=at(5), payload={"task_id": "t1"}),
+        _ev("task.created", sid, ts=at(4), payload={"task_id": "t1", "subject": "x"}),
+    ])
+    c = _card(human, sid)
+    assert c["subagents_open"] == 1 and c["open_tasks"] == []
+
+
+def test_ended_session_ignores_later_events(app_client):
+    _clear_limit()
+    tok = _agent("fl-end")
+    _human("fl-hend")
+    human = _login(app_client, "fl-hend")
+    sid = "s-" + uuid.uuid4().hex
+    t0 = _now() - timedelta(seconds=60)
+    _post(app_client, tok, [_ev("session.ended", sid, ts=_iso(t0))])
+    _post(app_client, tok, [_ev("status", sid, payload={"context_pct": 99})])
+    c = _card(human, sid, include="ended")
+    assert c["state"] == "ended" and c["context_pct"] is None
+    assert c["last_event_at"].startswith(_iso(t0)[:19])
+    # source=compact is the same process, so it doesn't revive; a resume does.
+    _post(app_client, tok, [_ev("session.started", sid, payload={"source": "compact"})])
+    assert _card(human, sid, include="ended")["state"] == "ended"
+    _post(app_client, tok, [_ev("session.started", sid, payload={"source": "resume"})])
+    assert _card(human, sid)["state"] == "idle"
+
+
+def test_compact_start_keeps_a_working_session_working(app_client):
+    _clear_limit()
+    tok = _agent("fl-compact")
+    _human("fl-hcompact")
+    human = _login(app_client, "fl-hcompact")
+    sid = "s-" + uuid.uuid4().hex
+    _post(app_client, tok, [_ev("turn.started", sid), _ev("subagent.started", sid, agent_id="a1")])
+    _post(app_client, tok, [_ev("session.started", sid, payload={"source": "compact"})])
+    c = _card(human, sid)
+    assert c["state"] == "working" and c["subagents_open"] == 1
+    _post(app_client, tok, [_ev("session.started", sid, payload={"source": "resume"})])
+    assert _card(human, sid)["subagents_open"] == 0
+
+
+def test_late_status_and_tool_do_not_overwrite_newer_values(app_client):
+    _clear_limit()
+    tok = _agent("fl-lstat")
+    _human("fl-hlstat")
+    human = _login(app_client, "fl-hlstat")
+    sid = "s-" + uuid.uuid4().hex
+    t0 = _now() - timedelta(seconds=30)
+    _post(app_client, tok, [
+        _ev("status", sid, ts=_iso(t0 + timedelta(seconds=5)), payload={"context_pct": 50}),
+        _ev("status", sid, ts=_iso(t0 + timedelta(seconds=1)), payload={"context_pct": 10}),
+        _ev("tool", sid, ts=_iso(t0 + timedelta(seconds=5)), payload={"tool_name": "Edit"}),
+        _ev("tool", sid, ts=_iso(t0 + timedelta(seconds=2)), payload={"tool_name": "Read"}),
+    ])
+    c = _card(human, sid)
+    assert c["context_pct"] == 50 and c["last_tool"] == "Edit"
+    assert c["last_event_at"].startswith(_iso(t0 + timedelta(seconds=5))[:19])
+
+
+def test_live_session_cap_per_account(app_client, monkeypatch):
+    from api import fleet
+
+    _clear_limit()
+    monkeypatch.setattr(fleet, "MAX_LIVE_SESSIONS_PER_ACCOUNT", 3)
+    tok = _agent("fl-cap")
+    evs = [_ev("turn.started", f"s-cap-{uuid.uuid4().hex[:8]}") for _ in range(5)]
+    body = _post(app_client, tok, evs).json()
+    assert body["accepted"] == 3 and [r["index"] for r in body["rejected"]] == [3, 4]
+    # Existing sessions still update.
+    assert _post(app_client, tok, [_ev("turn.ended", evs[0]["session_id"])]).json()["accepted"] == 1
+
+
+def test_board_order_windows_and_open_task_cap(app_client):
+    from api.db import SessionFactory
+    from api.models import FleetSession
+
+    _clear_limit()
+    tok = _agent("fl-orderb")
+    _human("fl-horderb")
+    human = _login(app_client, "fl-horderb")
+    a, b, c, d = ("s-" + uuid.uuid4().hex for _ in range(4))
+    _post(app_client, tok, [_ev("needs_input", a, ts=_iso(_now() - timedelta(seconds=40))),
+                            _ev("needs_input", b, ts=_iso(_now() - timedelta(seconds=20))),
+                            _ev("turn.started", c), _ev("session.ended", d)])
+    with SessionFactory() as db:
+        old = db.query(FleetSession).filter_by(session_id=d).one()
+        old.last_event_at = _now() - timedelta(hours=25)
+        db.commit()
+    ids = [s["session_id"] for s in _board(human)["sessions"]]
+    assert ids.index(c) < ids.index(b) < ids.index(a)  # newest first
+    ny = [s["session_id"] for s in human.get("/v1/fleet/needs-you").json()["sessions"]]
+    assert ny.index(a) < ny.index(b)  # oldest wait first
+    assert d not in [s["session_id"] for s in _board(human, include="ended")["sessions"]]
+    with SessionFactory() as db:
+        live = db.query(FleetSession).filter_by(session_id=c).one()
+        live.last_event_at = _now() - timedelta(hours=25)
+        db.commit()
+    assert c not in [s["session_id"] for s in _board(human)["sessions"]]
+
+    e = "s-" + uuid.uuid4().hex
+    _post(app_client, tok, [_ev("task.created", e, payload={"task_id": f"t{i}", "subject": "x"})
+                            for i in range(25)])
+    tasks = _card(human, e)["open_tasks"]
+    assert len(tasks) == 20 and tasks[-1]["task_id"] == "t24"
+
+
+def test_lower_ts_clamp(app_client):
+    from api.db import SessionFactory
+    from api.models import FleetEvent
+
+    _clear_limit()
+    tok = _agent("fl-low")
+    sid = "s-" + uuid.uuid4().hex
+    _post(app_client, tok, [_ev("turn.started", sid, ts=_iso(_now() - timedelta(days=3)))])
+    with SessionFactory() as db:
+        ts = db.query(FleetEvent).filter_by(session_id=sid).one().ts
+        ts = ts if ts.tzinfo else ts.replace(tzinfo=UTC)
+    assert ts >= _now() - timedelta(minutes=5, seconds=5)
+
+
+def test_integrity_error_retry_reads_the_winning_row(app_client, monkeypatch):
+    from api import fleet
+    from api.db import SessionFactory
+    from api.models import Account, FleetSession
+
+    _agent("fl-retry")
+    sid = "s-" + uuid.uuid4().hex
+    with SessionFactory() as db:
+        acc_id = db.query(Account).filter_by(handle="fl-retry").one().id
+    real = fleet._live_count
+
+    def competitor(db, account_id, now):
+        # Another writer creates the row between our SELECT and our INSERT.
+        with SessionFactory() as other:
+            other.add(FleetSession(account_id=account_id, session_id=sid, state="idle",
+                                   state_at=now, started_at=now, last_event_at=now,
+                                   open_tasks=[], open_subagents=[], tombstones=[]))
+            other.commit()
+        monkeypatch.setattr(fleet, "_live_count", real)
+        return 0
+
+    monkeypatch.setattr(fleet, "_live_count", competitor)
+    now = fleet.now_utc()
+    with SessionFactory() as db:
+        ev = fleet.clean_event(_ev("turn.started", sid), now)
+        ids, rejected = fleet.ingest(db, acc_id, [(0, ev)], now)
+    assert len(ids) == 1 and not rejected
+    with SessionFactory() as db:
+        rows = db.query(FleetSession).filter_by(session_id=sid).all()
+        assert len(rows) == 1 and rows[0].state == "working"
+
+
+def test_rate_limit_is_per_token_not_per_account(app_client):
+    _clear_limit()
+    _admin("add-account", "--kind", "agent", "--handle", "fl-2tok")
+    t1 = _admin("issue-token", "--account", "fl-2tok", "--scopes", "channel:none:read")["token"]
+    t2 = _admin("issue-token", "--account", "fl-2tok", "--scopes", "channel:none:read")["token"]
+    sid = "s-" + uuid.uuid4().hex
+    codes = [_post(app_client, t1, [_ev("turn.started", sid)]).status_code for _ in range(10)]
+    assert codes == [202] * 10
+    assert _post(app_client, t1, [_ev("turn.started", sid)]).status_code == 429
+    assert _post(app_client, t2, [_ev("turn.started", sid)]).status_code == 202
+
+
+def test_dm_link_needs_a_two_person_dm(app_client):
+    _clear_limit()
+    tok = _agent("fl-a16")
+    _human("fl-h16")
+    _human("fl-h16b")
+    _admin("seed-channel", "dm-three-fl16", "DM", "--kind", "dm")
+    for h in ("fl-h16", "fl-h16b", "fl-a16"):
+        _admin("add-member", h, "dm-three-fl16")
+    human = _login(app_client, "fl-h16")
+    _post(app_client, tok, [_ev("turn.started", "s-" + uuid.uuid4().hex)])
+    assert "dm-three-fl16" not in _board(human)["dm_slugs"].values()
+
+
+def test_ws_refuses_a_cross_origin_page(app_client):
+    from starlette.websockets import WebSocketDisconnect
+
+    _human("fl-h17")
+    human = _login(app_client, "fl-h17")
+    with pytest.raises(WebSocketDisconnect):
+        evil = {"origin": "http://evil.example"}
+        with human.websocket_connect("/v1/fleet/ws", headers=evil) as ws:
+            ws.receive_json()
+    with human.websocket_connect("/v1/fleet/ws", headers={"origin": "http://testserver"}) as ws:
+        assert ws.receive_json()["type"] == "hello"
+
+
+def test_agents_are_never_admins_even_with_a_planted_admin_token(app_client):
+    from api.auth.tokens import sha256_hash
+    from api.db import SessionFactory
+    from api.models import Account, AgentToken
+
+    _agent("fl-planted")
+    raw = uuid.uuid4().hex
+    with SessionFactory() as db:
+        acc = db.query(Account).filter_by(handle="fl-planted").one()
+        tok = AgentToken(account_id=acc.id, token_hash=sha256_hash(raw), scopes=["admin:*"])
+        db.add(tok)
+        db.commit()
+        tid = tok.id
+    try:
+        r = app_client.get("/v1/admin/accounts", headers={"authorization": f"Bearer {raw}"})
+        assert r.status_code == 403
+        me = app_client.get("/v1/auth/me", headers={"authorization": f"Bearer {raw}"}).json()
+        assert me["is_admin"] is False
+    finally:
+        _admin("revoke-token", "--id", str(tid))

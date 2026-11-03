@@ -386,11 +386,11 @@ class FleetSession(Base):
     __tablename__ = "fleet_sessions"
 
     id: Mapped[uuid_lib.UUID] = _uuid_pk()
+    # No separate index: the unique (account_id, session_id) leads with it.
     account_id: Mapped[uuid_lib.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("accounts.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     session_id: Mapped[str] = mapped_column(String(128), nullable=False)
     machine: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -410,12 +410,24 @@ class FleetSession(Base):
     rate_5h_pct: Mapped[float | None] = mapped_column(sa.Float, nullable=True)
     permission_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
     last_tool: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # When the status fields and last_tool were last set, so a late event
+    # can't overwrite newer values (the same guard state_at gives the state).
+    status_at: Mapped[datetime | None] = _ts_nullable()
+    tool_at: Mapped[datetime | None] = _ts_nullable()
     subagents_open: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    # Open subagents by agent_id, plus a counter for events without one.
+    open_subagents: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    subagents_anon: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default=sa.text("0")
     )
     open_tasks: Mapped[list[dict[str, Any]]] = mapped_column(
         JSON, nullable=False, default=list, doc="At most 20 {task_id, subject}."
     )
+    # Ids seen finishing before they were seen starting ("s:<agent>", "t:<task>"),
+    # so the late start is ignored. At most 64.
+    tombstones: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     started_at: Mapped[datetime] = _ts_default()
     last_event_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, index=True
