@@ -1153,3 +1153,35 @@ def test_compose_passes_every_fleet_setting_to_the_api(monkeypatch):
     s = Settings()
     assert s.fleet_activity is False and s.fleet_activity_hours == 72
     assert s.fleet_activity_mb_per_hour == 50
+
+
+def test_a_subagents_calls_outlive_the_parents_turn(app_client, activity_on, monkeypatch):
+    """Round 5: background subagent work can outlive the parent's turn, so
+    its open calls close at its own subagent.stopped, not the turn's end;
+    and the closed row is published to viewers."""
+    from api.fleet_activity import NOT_FINISHED
+
+    tok = _agent("fa-bg-sub")
+    sid = "s-" + uuid.uuid4().hex
+    t0 = _now() - timedelta(seconds=60)
+    _post(_tls(), tok, [_ev("turn.started", sid, ts=_iso(t0)),
+                        _ev("subagent.started", sid, agent_id="bg", ts=_iso(t0)),
+                        _start(sid, "build", "make -j8", agent_id="bg", ts=_iso(t0 + timedelta(seconds=1))),
+                        _start(sid, "main", "ls", ts=_iso(t0 + timedelta(seconds=1)))])
+    viewer = _viewer(app_client, "fa-bg-viewer", monkeypatch)
+    with viewer.websocket_connect("/v1/fleet/ws") as ws:
+        ws.receive_json()
+        _post(_tls(), tok, [_ev("turn.ended", sid, ts=_iso(t0 + timedelta(seconds=3)))])
+        calls = {c.tool_use_id: c for c in _calls(sid)}
+        assert calls["build"].finished_at is None, "subagent call closed by the parent's turn"
+        assert calls["main"].error == NOT_FINISHED
+        frames = []
+        for _ in range(10):
+            f = ws.receive_json()
+            frames.append(f)
+            if f["type"] == "fleet.call" and f["call"].get("status") == "error":
+                break
+        assert any(f["type"] == "fleet.call" and f["call"].get("status") == "error" for f in frames)
+    _post(_tls(), tok, [_ev("subagent.stopped", sid, agent_id="bg", ts=_iso(t0 + timedelta(seconds=9)))])
+    build = next(c for c in _calls(sid) if c.tool_use_id == "build")
+    assert build.ok is False and build.error == NOT_FINISHED

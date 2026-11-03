@@ -125,9 +125,12 @@ def record(db: Session, account_id: uuid.UUID, s: FleetSession, ev: CleanEvent) 
         row = _message(db, account_id, ev)
         return [row] if row is not None else []
     if t in ("subagent.started", "subagent.stopped") and ev.agent_id:
-        return [_subagent(db, account_id, ev, started=t == "subagent.started")]
+        sub = _subagent(db, account_id, ev, started=t == "subagent.started")
+        if t == "subagent.stopped":
+            return [*_close_unfinished(db, account_id, ev.session_id, ev.agent_id, ev.ts), sub]
+        return [sub]
     if t == "turn.ended":
-        closed = _close_unfinished(db, account_id, ev)
+        closed = _close_unfinished(db, account_id, ev.session_id, None, ev.ts)
     else:
         closed = []
     if t == "turn.ended" and s.state == "idle" and aware(s.state_at) == ev.ts:
@@ -150,22 +153,27 @@ def record(db: Session, account_id: uuid.UUID, s: FleetSession, ev: CleanEvent) 
 NOT_FINISHED = "not finished (denied, blocked or interrupted)"
 
 
-def _close_unfinished(db: Session, account_id: uuid.UUID, ev: CleanEvent) -> list[FleetCall]:
+def _close_unfinished(db: Session, account_id: uuid.UUID, session_id: str,
+                      agent_id: str | None, at: datetime) -> list[FleetCall]:
     """A call denied at the permission prompt or blocked by a hook fires
     PreToolUse and never PostToolUse (Plumb, Claude Code 2.1.317), so its row
-    would show running for ever. The turn's end closes what's still open from
-    before it. A real finish arriving later still wins (_call)."""
+    would show running for ever. The main agent's calls close at the turn's
+    end; a subagent's at its own subagent.stopped, since its work can outlive
+    the parent's turn (round 5). Only calls started before that point. A
+    real finish arriving later still wins (_call)."""
+    who = FleetCall.agent_id.is_(None) if agent_id is None else FleetCall.agent_id == agent_id
     open_calls = db.execute(
         select(FleetCall).where(
             FleetCall.account_id == account_id,
-            FleetCall.session_id == ev.session_id,
+            FleetCall.session_id == session_id,
+            who,
             FleetCall.finished_at.is_(None),
             FleetCall.started_at.is_not(None),
-            FleetCall.started_at <= ev.ts,
+            FleetCall.started_at <= at,
         )
     ).scalars().all()
     for c in open_calls:
-        c.finished_at, c.ok, c.error = ev.ts, False, NOT_FINISHED
+        c.finished_at, c.ok, c.error = at, False, NOT_FINISHED
     if open_calls:
         db.flush()
     return list(open_calls)

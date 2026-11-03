@@ -248,3 +248,28 @@ def test_every_multi_line_fixture_with_windows_line_endings(case):
     assert case["leak"] not in redact_preview(crlf)
     assert case["leak"] not in (_preview(65536)(crlf) or "")
     assert case["leak"] not in redact_preview(case["input"].replace("\n", "\r"))
+
+
+@pytest.mark.parametrize("indent", [0, 16, 24, 40])
+@pytest.mark.parametrize("form", ["raw", "cat-n", "arrow"])
+def test_a_deeply_indented_truncated_key_is_redacted(form, indent):
+    """Round 5: separators count indentation, so a key nested 16+ deep (a
+    YAML block scalar) leaked whole when they were capped at 20."""
+    pad = " " * indent
+    if form == "raw":
+        body = "\n".join(pad + x for x in KEY_LINES[:12])
+    elif form == "cat-n":
+        body = "\n".join(f"{i + 2:6d}\t{pad}{x}" for i, x in enumerate(KEY_LINES[:12]))
+    else:
+        body = "\n".join(f"{i + 2:6d}→{pad}{x}" for i, x in enumerate(KEY_LINES[:12]))
+    text = f"{pad}-----BEGIN PRIVATE KEY-----\n\n\n{body}\n"
+    out = redact_preview(text)
+    assert not [x for x in KEY_LINES[:12] if x[8:40] in out], (form, indent)
+
+
+def test_a_fragment_after_a_marker_is_redacted():
+    from api.fleet_redact import _remnants
+
+    assert _remnants("[REDACTED-HIGH-ENTROPY]Zx9Yw8Vu7Ts6 rest") == \
+        "[REDACTED-HIGH-ENTROPY][REDACTED-SECRET] rest"
+    assert _remnants("password=[REDACTED-SECRET] next") == "password=[REDACTED-SECRET] next"
