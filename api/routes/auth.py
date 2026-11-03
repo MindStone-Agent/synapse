@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -63,6 +63,7 @@ def me(ctx: AuthContext = Depends(get_current_auth)) -> AccountOut:
 @router.post("/login")
 def login(
     body: LoginRequest,
+    request: Request,
     response: Response,
     db: Session = Depends(get_session),
 ) -> dict[str, str]:
@@ -101,9 +102,10 @@ def login(
         max_age=int(SESSION_TTL.total_seconds()),
         httponly=True,
         samesite="lax",
-        # secure=True will be flipped on by the prod overlay via env later;
-        # leaving off in dev (no TLS at Caddy:8080).
-        secure=False,
+        # Secure when the login came over the TLS listener (Hearth, #31), so
+        # that cookie never goes over plain http. The LAN listener (:8080) is
+        # http, and its cookie can't be Secure or the browser drops it.
+        secure=request.url.scheme == "https",
         path="/",
     )
 

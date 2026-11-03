@@ -246,7 +246,7 @@ GET   /v1/fleet/ws                # humans only: {"type": "fleet.session", "sess
 - **Privacy:** each event type has an allow-list of payload fields, and everything else is dropped before insert: no prompt text, tool inputs or tool outputs. Task subjects are capped at 120 characters and run through a secret-shape redaction.
 - **Limits:**
   - 100 events and 64 KB per request.
-  - Each token has a bucket: a burst of 100 events, refilled at 20 a second, and a request costs one token per event it carries. Over that it's a 429 with `Retry-After`, and a batch the bucket can't cover is refused whole.
+  - Each token has a bucket: a burst of 100, refilled at 20 a second. A request costs one token per event it carries, plus one per 4 KB of activity preview text (redaction costs CPU). Over that it's a 429 with `Retry-After`, and a batch the bucket can't cover is refused whole.
   - At most 50 live sessions per agent; live means not ended and not stale, so a crashed session frees its slot. An event that would start or bring back a session past that is rejected per event.
   - `ts` is converted to UTC and clamped to server time ±5 min.
   - Names and ids (`machine`, `tool_name`, `model`, `kind`, `task_id`, `agent_id`…) must be short tokens with no spaces, or they're dropped.
@@ -255,7 +255,7 @@ GET   /v1/fleet/ws                # humans only: {"type": "fleet.session", "sess
   - **Racing hooks:** the reporter forks one process per hook, so posts race. Ingest runs one batch at a time: a process lock, plus a `FOR UPDATE` taken on all of a batch's existing rows up front in sorted order. Production runs one worker. More than one Postgres worker would also need the new-row inserts and the live count serialised.
   - **Late events:** an event older than the one that set the current state can't change it. The status fields and `last_tool` carry the same guard.
   - **Ended sessions:** an ended session ignores everything except a `session.started` from a new process (startup, resume, clear or fork). `source=compact` comes from inside a running session, so it changes nothing.
-  - **needs_you** clears only on the next `turn.*` or `tool` event. A permission prompt's card reads "waiting on you, or running a tool you approved": Phase 0 has no hook between the approval and the tool's end, and Phase 2 fixes that.
+  - **needs_you** clears only on the next `turn.*`, `tool` or `tool.finished` event, or `session.ended`. A `tool.started` leaves it alone: its hook and the permission prompt's are separate processes, so the start can be stamped at or after the prompt it precedes (Hearth, #31). A permission prompt's card reads "waiting on you, or running a tool you approved": Phase 0 has no hook between the approval and the tool's end, and Phase 2 fixes that.
   - **Subagents** are counted by `agent_id`. A stop that overtakes its start leaves a tombstone. The late start spends the tombstone and is ignored, so a later reuse of the id counts. The count resets on `turn.ended`, so a lost stop heals at the end of the turn.
   - **Tasks** are matched by `task_id`. Completing an id that isn't open is a no-op.
 - **The board:** live sessions silent under 24 h, newest first, at most 50 cards per agent and 500 in all. `include=ended` adds sessions ended in the last 24 h. Needs-you lists the oldest wait first, with the same per-agent cap and 200 in all.
@@ -267,29 +267,33 @@ GET   /v1/fleet/ws                # humans only: {"type": "fleet.session", "sess
 What each agent and subagent is running and saying, on top of the status board. Clint asked for it: "complete visibility in a single screen".
 
 ```
-GET   /v1/fleet/agents                      # humans: one panel per agent (current session, previous ones); viewers also get the subagent tree
-GET   /v1/fleet/sessions/{id}/timeline      # viewers: calls and replies, newest first, summaries only (?agent_id=main|<id>, ?before=)
-GET   /v1/fleet/calls/{id}                  # viewers: the full captured input and output, written to audit_log
-GET   /v1/fleet/messages/{id}               # viewers: a reply's full text, written to audit_log
+GET   /v1/fleet/agents                      # humans: one panel per agent (current session, previous ones); viewers over TLS also get the subagent tree
+GET   /v1/fleet/sessions/{id}/timeline      # viewers, TLS only: calls and replies, newest first, summaries only (?agent_id=main|<id>, ?before=)
+GET   /v1/fleet/calls/{id}                  # viewers, TLS only: the full captured input and output, written to audit_log
+GET   /v1/fleet/messages/{id}               # viewers, TLS only: a reply's full text, written to audit_log
 ```
 
 - **Events:**
   - `tool.started`: `tool_use_id`, `tool_name`, and `input_preview` up to 4 KB.
-  - `tool.finished`: `ok`, `error`, `duration_ms`, and `output_preview` up to 16 KB. It also counts as the status layer's `tool`.
+  - `tool.finished`: `ok`, `error` (the failure's output) and `output_preview`, each up to 16 KB, and `duration_ms`. When activity is accepted it also counts as the status layer's `tool`.
   - `message`: `message_id` and `text` up to 8 KB. It carries the agent's own replies, never the human's prompts.
   - `subagent.started` gains a `description`.
   - The two `tool.*` events build one `fleet_calls` row, whichever arrives first. Replies are deduplicated by `message_id`.
 - **The switch:**
   - `SYNAPSE_FLEET_ACTIVITY` is off by default.
-  - When it's on, activity is accepted only over TLS (the proxy's `X-Forwarded-Proto`) or from loopback.
-  - Otherwise `tool.started` and `message` are rejected per event, `tool.finished` counts for status only, and subagent descriptions are dropped.
+  - When it's on, activity is accepted only over TLS (the proxy's `X-Forwarded-Proto`) or from a direct loopback client (one with no `X-Forwarded-*` header).
+  - Otherwise `tool.started`, `tool.finished` and `message` are rejected per event (Hearth's ruling), and subagent descriptions are dropped. A reporter keeps the status layer's `tool` event for the board.
 - **Who sees it:** the humans in `SYNAPSE_FLEET_VIEWERS`. When that's unset, the admin handles. Everyone else sees status only, and their socket never carries activity frames.
+- **Reads are TLS-only too** (Hearth, round 2): the timeline, the expands, the subagent tree and the socket's activity frames are served only over TLS or to loopback. A viewer on the plain listener sees the status board and a one-line note pointing at `SYNAPSE_FLEET_ACTIVITY_URL`. The session cookie is `Secure` when the login came over TLS.
+- **Budget:** `SYNAPSE_FLEET_ACTIVITY_MB_PER_HOUR` (50) of preview text per agent per rolling hour, counted as received and charged before redaction, so it also caps the redaction work one agent can cause.
 - **Redaction:**
   - Previews are redacted by the reporter, and again by the server, before they're stored.
-  - The server's patterns are linear in the text. They cover key shapes, `Authorization:` headers, private-key blocks, `user:pass@` URLs, `NAME=value` where NAME contains SECRET, TOKEN, KEY or PASS, and long base64/hex runs.
+  - The server runs the reporter's own pass (MS4CC's scrubber, vendored and pinned) and extra rules for command output. They cover key and token shapes, `Authorization:`/`Cookie:` headers, private-key blocks, `user:pass@` URLs, CLI passwords (`-p`, `-a`, `--user`), `NAME=value` and YAML keys that name a secret, `.netrc`/`.pgpass` lines, a Kubernetes Secret's `data:` values, signed-URL signatures, and mixed-case base64 runs over 100 characters. `tests/fixtures/fleet_secrets.json` is the shared list both sides must pass. It is a best-effort filter, not a guarantee: a secret in a shape no rule knows gets through, which is why activity is viewer-only, TLS-only and kept 72 h.
+  - It stays linear: the scrubber runs on 1 KB chunks (it otherwise re-scans the text once per secret value it finds), and the cross-chunk part of that is done once over the whole text for the 32 longest values. Worst case measured about 0.35 s for 64 KB of distinct secret values, which the per-4 KB rate charge bounds.
   - Anything over its cap is cut to a head and a tail with a `[truncated]` marker.
 - **The socket:** carries summaries only: a 240-character head, the status and the duration. The full input and output come only from the audited GETs.
-- **Retention:** previews live only in `fleet_calls`, `fleet_messages` and `fleet_subagents`, never in `fleet_events`. They're pruned hourly after `SYNAPSE_FLEET_ACTIVITY_HOURS` (72 by default).
+- **Retention:** previews live only in `fleet_calls`, `fleet_messages` and `fleet_subagents`, never in `fleet_events`. They're pruned hourly after `SYNAPSE_FLEET_ACTIVITY_HOURS` (72 by default), counted from when each row was first seen: re-sending an event never moves a row's time forward.
+- **Audit:** each expand writes an `audit_log` row naming the reader, the owning account, its session row and the client-reported `via` (`click`, or `follow` for follow mode). It outlives the 72 h prune. The 240-character heads in the timeline and on the socket are not audited, by design.
 
 
 ---

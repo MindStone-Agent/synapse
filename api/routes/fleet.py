@@ -33,6 +33,7 @@ from fastapi import (
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
+from starlette.requests import HTTPConnection
 
 from api import fleet, fleet_activity
 from api.auth.dependency import SESSION_COOKIE_NAME, AuthContext, _resolve_session, get_current_auth
@@ -56,7 +57,9 @@ WS_RECHECK_S = 60.0
 WS_ACTIVITY_ENDED = 4003  # still a human, no longer a viewer: reconnect board-only
 WS_RECHECK_FAILED = 1011  # a transient error (say, "database is locked")
 
-_RATE_DETAIL = "Rate limit: burst 100 events, then 20 a second per token"
+_RATE_DETAIL = ("Rate limit: burst 100, then 20 a second per token; an event costs 1, "
+                "plus 1 per 4 KB of preview text")
+PREVIEW_BYTES_PER_TOKEN = 4096
 
 
 def _too_fast(wait: float) -> JSONResponse:
@@ -115,15 +118,35 @@ def activity_transport(request: Request) -> str | None:
     listener, whatever the client sent (web/Caddyfile)."""
     if not get_settings().fleet_activity:
         return "activity disabled"
-    if request.url.scheme == "https":
-        return None
-    host = request.client.host if request.client else ""
+    return None if secure_transport(request) else "activity needs TLS"
+
+
+def secure_transport(conn: HTTPConnection) -> bool:
+    """Over TLS (https, or wss for the socket), or a direct loopback client.
+
+    Reads are held to this as well as ingest (Hearth, #31 round 2): activity
+    is commands and their output, so it doesn't go back out in the clear
+    either. Loopback counts only with no X-Forwarded-* header: through a
+    proxy, client.host is what X-Forwarded-For said, not who connected."""
+    if conn.url.scheme in ("https", "wss"):
+        return True
+    if "x-forwarded-for" in conn.headers or "x-forwarded-proto" in conn.headers:
+        return False
+    host = conn.client.host if conn.client else ""
     try:
-        if ipaddress.ip_address(host).is_loopback:
-            return None
+        return ipaddress.ip_address(host).is_loopback
     except ValueError:
-        pass
-    return "activity needs TLS"
+        return False
+
+
+def activity_note(account: object, secure: bool) -> str | None:
+    """For a viewer on the plain listener: where activity is."""
+    if secure or not fleet_activity.can_view(account):
+        return None
+    url = get_settings().fleet_activity_url.strip()
+    if url:
+        return f"Activity is available over https at {url}"
+    return "Activity is available over https."
 
 
 def _clean_all(items, now, refused, account_id):  # type: ignore[no-untyped-def]
@@ -132,9 +155,15 @@ def _clean_all(items, now, refused, account_id):  # type: ignore[no-untyped-def]
     valid: list[tuple[int, fleet.CleanEvent]] = []
     rejected: list[dict[str, object]] = []
     for i, item in enumerate(items):
+        # The budget is charged on the bytes as received, before redaction
+        # reads them, so it bounds that work too (round-2 review).
+        if (refused is None and isinstance(item, dict)
+                and item.get("type") in fleet.ACTIVITY_TYPES | {"subagent.started"}
+                and not fleet_activity.budget.charge(
+                    account_id, fleet_activity.raw_preview_bytes(item), time.monotonic())):
+            rejected.append({"index": i, "reason": fleet_activity.BUDGET_EXCEEDED})
+            continue
         result = fleet.clean_event(item, now, refused)
-        if not isinstance(result, str):
-            result = fleet_activity.budget.charge(account_id, result, time.monotonic())
         if isinstance(result, str):
             rejected.append({"index": i, "reason": result})
         else:
@@ -160,8 +189,14 @@ async def post_events(request: Request, ctx: AuthContext = Depends(require_agent
     items = body["events"]
     if len(items) > fleet.MAX_EVENTS_PER_REQUEST:
         raise HTTPException(status_code=413, detail="At most 100 events per request")
-    if len(items) > 1:
-        rest = min(len(items), limiter.burst) - 1
+    # One token per event, plus one per PREVIEW_BYTES_PER_TOKEN of preview
+    # text: redaction is linear now, but its worst case is about 5 ms a KB
+    # (a regex per distinct secret value inside the vendored scrubber), so
+    # the bucket bounds that CPU as well as the event count (round 2).
+    preview = sum(fleet_activity.raw_preview_bytes(i) for i in items)
+    cost = len(items) + preview // PREVIEW_BYTES_PER_TOKEN
+    if cost > 1:
+        rest = min(cost, limiter.burst) - 1
         wait = limiter.check(ctx.token_id, time.monotonic(), cost=rest)
         if wait:
             # The first token is already spent, and the retry pays it again.
@@ -208,12 +243,16 @@ def _viewer(ctx: AuthContext) -> AuthContext:
     return ctx
 
 
-def require_viewer(ctx: AuthContext = Depends(require_human)) -> AuthContext:
-    return _viewer(ctx)
+def require_viewer(request: Request, ctx: AuthContext = Depends(require_human)) -> AuthContext:
+    _viewer(ctx)
+    if not secure_transport(request):
+        raise HTTPException(status_code=403, detail="activity needs TLS")
+    return ctx
 
 
 @router.get("/agents")
 def list_agents(
+    request: Request,
     ctx: AuthContext = Depends(require_human),
     db: Session = Depends(get_session),
 ) -> dict[str, object]:
@@ -221,7 +260,8 @@ def list_agents(
     latest), the others as previous sessions, and for activity viewers the
     current session's subagent tree."""
     now = fleet.now_utc()
-    viewer = fleet_activity.can_view(ctx.account)
+    secure = secure_transport(request)
+    viewer = fleet_activity.can_view(ctx.account) and secure
     by_handle: dict[str, list[dict[str, object]]] = {}
     for c in fleet.board(db, now, include_ended=True):
         by_handle.setdefault(str(c["handle"]), []).append(c)
@@ -242,6 +282,7 @@ def list_agents(
     return {
         "agents": panels,
         "activity": viewer,
+        "activity_note": activity_note(ctx.account, secure),
         "dm_slugs": fleet.dm_slugs(db, ctx.account.id),
         "now": fleet.iso(now),
         "stale_after_s": int(fleet.STALE_AFTER.total_seconds()),
@@ -293,8 +334,7 @@ def get_call(
     c = db.get(FleetCall, _uuid_or_404(call_id))
     if c is None or fleet.aware(c.at) < fleet.now_utc() - fleet_activity.retention():
         raise HTTPException(status_code=404, detail="Not found")
-    fleet_activity.audit_expand(db, ctx.account.id, "call", c.id,
-                                {"session_id": c.session_id, "tool_name": c.tool_name, "via": via})
+    fleet_activity.audit_expand(db, ctx.account.id, "call", c, via, tool_name=c.tool_name)
     return fleet_activity.call_full(c)
 
 
@@ -309,8 +349,7 @@ def get_message(
     m = db.get(FleetMessage, _uuid_or_404(message_id))
     if m is None or fleet.aware(m.at) < fleet.now_utc() - fleet_activity.retention():
         raise HTTPException(status_code=404, detail="Not found")
-    fleet_activity.audit_expand(db, ctx.account.id, "message", m.id,
-                                {"session_id": m.session_id, "via": via})
+    fleet_activity.audit_expand(db, ctx.account.id, "message", m, via)
     return {**fleet_activity.message_summary(m), "text": m.text, "truncated": m.truncated}
 
 
@@ -365,7 +404,7 @@ async def fleet_stream(websocket: WebSocket) -> None:
         if ctx.account.kind != "human":
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="humans only")
             return
-        viewer = fleet_activity.can_view(ctx.account)
+        viewer = fleet_activity.can_view(ctx.account) and secure_transport(websocket)
     finally:
         db.close()
 

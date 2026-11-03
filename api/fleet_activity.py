@@ -14,6 +14,7 @@ even then only over TLS or from loopback (see routes/fleet.py).
 
 from __future__ import annotations
 
+import threading
 import uuid
 from collections import deque
 from datetime import datetime, timedelta
@@ -66,25 +67,42 @@ def _first_line(text: str | None, limit: int = 120) -> str | None:
 PREVIEW_KEYS = ("input_preview", "output_preview", "error", "text", "description")
 
 
+BUDGET_EXCEEDED = "activity budget exceeded for this agent this hour"
+
+
+def raw_preview_bytes(raw: Any) -> int:
+    """The preview text an event carries, as received: what redaction will
+    have to read, so the budget bounds that work, not just storage."""
+    p = raw.get("payload") if isinstance(raw, dict) else None
+    if not isinstance(p, dict):
+        return 0
+    return sum(len(v) for k in PREVIEW_KEYS if isinstance(v := p.get(k), str))
+
+
 class Budget:
-    """Preview bytes per account per rolling hour (SYNAPSE_FLEET_ACTIVITY_MB_PER_HOUR).
-    In-process, like the rate limiter; ingest runs in one worker."""
+    """Preview bytes per account per rolling hour (SYNAPSE_FLEET_ACTIVITY_MB_PER_HOUR),
+    counted as received, before redaction, so it also caps the redaction work
+    one agent can cause. In-process, like the rate limiter. Called from the
+    threadpool, so it locks, and it keeps a running total per account rather
+    than summing the window on every event."""
 
     def __init__(self) -> None:
-        self._spent: dict[object, deque[tuple[float, int]]] = {}
+        self._lock = threading.Lock()
+        self._spent: dict[object, tuple[deque[tuple[float, int]], list[int]]] = {}
 
-    def charge(self, account_id: object, ev: CleanEvent, t: float) -> CleanEvent | str:
-        size = sum(len(ev.payload.get(k) or "") for k in PREVIEW_KEYS)
-        if not size:
-            return ev
-        q = self._spent.setdefault(account_id, deque())
-        while q and t - q[0][0] >= 3600:
-            q.popleft()
+    def charge(self, account_id: object, size: int, t: float) -> bool:
+        if size <= 0:
+            return True
         cap = get_settings().fleet_activity_mb_per_hour * 1024 * 1024
-        if sum(n for _, n in q) + size > cap:
-            return "activity budget exceeded for this agent this hour"
-        q.append((t, size))
-        return ev
+        with self._lock:
+            q, total = self._spent.setdefault(account_id, (deque(), [0]))
+            while q and t - q[0][0] >= 3600:
+                total[0] -= q.popleft()[1]
+            if total[0] + size > cap:
+                return False
+            q.append((t, size))
+            total[0] += size
+            return True
 
 
 budget = Budget()
@@ -119,10 +137,16 @@ def record(db: Session, account_id: uuid.UUID, s: FleetSession, ev: CleanEvent) 
             )
         ).scalars().all()
         for sub in running:
-            sub.running, sub.stopped_at, sub.at = False, ev.ts, ev.ts
+            sub.running, sub.stopped_at = False, ev.ts
             sub.stopped_by_turn = True
         return list(running)
     return []
+
+
+# `at` on the three activity tables is when the row was first seen: it only
+# ever moves back (a late start), never forward, so retention counts from the
+# first event and a reporter can't keep a row alive past it by re-sending
+# (round-2 security review).
 
 
 def _get(db, model, account_id, session_id, **key):  # type: ignore[no-untyped-def]
@@ -161,8 +185,6 @@ def _call(db: Session, account_id: uuid.UUID, ev: CleanEvent) -> FleetCall:
         if p.get("output_preview"):
             row.output_preview = p["output_preview"]
             row.output_truncated = _truncated(p.get("output_truncated"), row.output_preview)
-        if row.started_at is None:
-            row.at = ev.ts  # the start may still arrive; it will move `at` back
     db.flush()
     return row
 
@@ -176,7 +198,6 @@ def _revive(db: Session, account_id: uuid.UUID, ev: CleanEvent) -> FleetSubagent
     if sub is None or sub.running or not sub.stopped_by_turn:
         return None
     sub.running, sub.stopped_by_turn, sub.stopped_at = True, False, None
-    sub.at = max(aware(sub.at), ev.ts)
     db.flush()
     return sub
 
@@ -212,7 +233,7 @@ def _subagent(db: Session, account_id: uuid.UUID, ev: CleanEvent, started: bool)
         row.stopped_at = ev.ts
         row.running = False
         row.stopped_by_turn = False
-    row.at = max(aware(row.at), ev.ts)
+    row.at = min(aware(row.at), ev.ts)
     db.flush()
     return row
 
@@ -355,12 +376,21 @@ def subagents(db: Session, s: FleetSession) -> list[dict[str, Any]]:
     return [subagent_summary(r) for r in rows]
 
 
-def audit_expand(db: Session, actor_id: uuid.UUID, kind: str, target_id: uuid.UUID,
-                 meta: dict[str, Any]) -> None:
-    """`meta` carries `via`: "click" for a person opening a row, "follow" for
-    follow mode keeping the newest call open."""
+def audit_expand(db: Session, actor_id: uuid.UUID, kind: str, row: FleetCall | FleetMessage,
+                 via: str, **extra: Any) -> None:
+    """One audit row per expand. It names whose data was read (the owning
+    account and its FleetSession row, since session ids are the reporter's
+    and can repeat across accounts) and keeps that after the 72 h prune.
+    `via` is what the client said ("click", or "follow" for follow mode
+    keeping the newest call open), so it's recorded as client-reported."""
+    s = db.execute(
+        select(FleetSession.id).where(FleetSession.account_id == row.account_id,
+                                      FleetSession.session_id == row.session_id)
+    ).scalar_one_or_none()
+    meta = {"owner_account_id": str(row.account_id), "session_id": row.session_id,
+            "session_row_id": str(s) if s else None, "via_client_reported": via, **extra}
     db.add(AuditLog(actor_account_id=actor_id, action=f"fleet.{kind}.expand",
-                    target_type=f"fleet_{kind}", target_id=target_id, audit_metadata=meta))
+                    target_type=f"fleet_{kind}", target_id=row.id, audit_metadata=meta))
     db.commit()
 
 

@@ -48,6 +48,21 @@ ADVERSARIAL = [
     "authorization: " * 4000,
     "curl -u a:" * 6000,
     ("ab\n") * 20000,
+    # Round 2: many distinct key=value secrets, which made the vendored
+    # scrubber re-scan the text once per value (2.9 s at 64 KB), and the new rules.
+    "".join(f"DB_PASS={i:012x}{i * 7919:08x}\n" for i in range(2600)),
+    " ".join(f"A_PASS={i:06x}" for i in range(4600)),
+    "machine x " * 6000,
+    "password " * 7000,
+    ":1:" * 20000,
+    "?sig=" * 12000,
+    "redis-cli -a " * 4500,
+    "curl --user " * 5000,
+    "mysql -p'" * 7000,
+    "token: " * 9000,
+    ("  k: v\n" * 8000) + "kind: Secret\ndata:\n",
+    "kind: Secret\ndata:\n" + ("  k: " + "v" * 60 + "\n") * 900,
+    "Ab1" * 21000,
 ]
 
 
@@ -56,3 +71,14 @@ def test_no_rule_is_slow_on_64kb(text):
     t = time.perf_counter()
     redact_preview(text)
     assert time.perf_counter() - t < 0.5  # linear rules take tens of ms here
+
+
+def test_a_secret_found_in_one_chunk_is_redacted_in_another():
+    """The scrubber runs per chunk to stay linear; a value it found by its key
+    (password=...) is still removed where it repeats bare, chunks later."""
+    from api import fleet_redact
+
+    value = "Zq7Wx3Vb9Nm2Lk5Jh8"
+    text = f"password={value}\n" + "ordinary output line\n" * 400 + f"echo {value}\n"
+    assert len(text) > 4 * fleet_redact._CHUNK
+    assert value not in redact_preview(text)

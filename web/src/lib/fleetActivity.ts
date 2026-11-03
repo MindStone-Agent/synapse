@@ -68,6 +68,23 @@ export interface AgentPanelMeta {
 export interface AgentsMeta {
   agents: AgentPanelMeta[]
   activity: boolean
+  /** For a viewer on the plain listener: where activity is (reads are TLS-only). */
+  activity_note?: string | null
+}
+
+/** Activity access ended (the socket's hello says so, after a 4003 close and
+ * the reconnect): drop the subagent trees and every cached timeline, call and
+ * message, so nothing already fetched stays on screen. */
+export function dropActivity(qc: QueryClient) {
+  const meta = qc.getQueryData<AgentsMeta>(['fleet', 'agents'])
+  for (const k of ['timeline', 'call', 'message']) qc.removeQueries({ queryKey: ['fleet', k] })
+  if (!meta?.activity) return
+  qc.setQueryData<AgentsMeta>(['fleet', 'agents'], {
+    ...meta,
+    activity: false,
+    agents: meta.agents.map((a) => ({ ...a, subagents: undefined })),
+  })
+  void qc.invalidateQueries({ queryKey: ['fleet', 'agents'] })
 }
 
 /** Which agent's calls a timeline shows: everything, the main agent, or one subagent. */

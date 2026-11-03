@@ -498,7 +498,9 @@ class FleetCall(Base):
         Boolean, nullable=False, default=False, server_default=sa.false()
     )
     ok: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Text, not VARCHAR: the failure's output, up to 16 KB (Postgres refused
+    # the old String(500) and lost the whole batch; SQLite never checks).
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
     duration_ms: Mapped[int | None] = mapped_column(sa.Integer, nullable=True)
     started_at: Mapped[datetime | None] = _ts_nullable()
     finished_at: Mapped[datetime | None] = _ts_nullable()

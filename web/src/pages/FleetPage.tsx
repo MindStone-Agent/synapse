@@ -582,6 +582,11 @@ export function FleetPage() {
             {live === 'open' ? '● live' : live === 'closed' ? 'offline · polling' : 'connecting…'}
           </span>
         </div>
+        {agentsMeta.data?.activity_note && (
+          <p className="font-mono text-xs" style={{ color: 'var(--muted)' }} data-testid="activity-note">
+            {agentsMeta.data.activity_note}
+          </p>
+        )}
       </div>
 
       <div

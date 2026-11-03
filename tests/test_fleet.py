@@ -767,7 +767,8 @@ def test_redaction_catches_secrets_and_spares_identifiers():
     for secret in ("pass: hunter2hunter2", "pwd=abc", "AbCdEf0123456789AbCdEf0123456789xyz",
                    "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4f",
                    "sk_live_abcdefgh1234", "postgres://user:pw@db.local/x"):
-        assert "[redacted]" in subject(f"rotate {secret} now"), secret
+        out = subject(f"rotate {secret} now")
+        assert "redacted" in out.lower() and secret not in out, secret
     assert subject("bypass: on") == "bypass: on"
     assert len(subject("x " * 200)) <= 120
 
@@ -1296,7 +1297,7 @@ def test_redaction_runs_before_the_cut():
         return ev.payload.get("subject")
 
     out = subject("sk-" + "A" * 385 + " ghp_" + "B" * 36)
-    assert "ghp_" not in out and "B" not in out, out
+    assert "ghp_B" not in out and "BBBB" not in out, out
     cwd = clean_event({"type": "session.started", "session_id": "s1",
                        "payload": {"cwd_name": "/w/" + "sk-" + "C" * 600}}, _now())
     assert "C" not in (cwd.payload.get("cwd_name") or "")

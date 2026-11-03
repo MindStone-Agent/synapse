@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query'
 import { api } from './api'
 import { parseTimestamp } from './format'
-import { applyActivityFrame, type ActivityFrame, type AgentsMeta } from './fleetActivity'
+import { applyActivityFrame, dropActivity, type ActivityFrame, type AgentsMeta } from './fleetActivity'
 import { useSocket, type StreamStatus } from './realtime'
 
 export type FleetState = 'working' | 'idle' | 'needs_you' | 'ended' | 'stale'
@@ -147,6 +147,10 @@ export function useFleet(includeEnded: boolean): {
 
   const onEvent = useCallback(
     (ev: FleetStreamEvent) => {
+      if (ev.type === 'hello') {
+        if (!ev.activity) dropActivity(qc)
+        return
+      }
       if (ev.type === 'fleet.call' || ev.type === 'fleet.message' || ev.type === 'fleet.subagent') {
         applyActivityFrame(qc, ev)
         return

@@ -37,7 +37,7 @@ def upgrade() -> None:
     sa.Column('output_preview', sa.Text(), nullable=True),
     sa.Column('output_truncated', sa.Boolean(), server_default=sa.false(), nullable=False),
     sa.Column('ok', sa.Boolean(), nullable=True),
-    sa.Column('error', sa.String(length=500), nullable=True),
+    sa.Column('error', sa.Text(), nullable=True),
     sa.Column('duration_ms', sa.Integer(), nullable=True),
     sa.Column('started_at', sa.DateTime(timezone=True), nullable=True),
     sa.Column('finished_at', sa.DateTime(timezone=True), nullable=True),

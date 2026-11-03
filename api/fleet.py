@@ -173,12 +173,20 @@ def _cut(v: str, limit: int) -> str:
 
 
 def _redacted(limit: int) -> Callable[[Any], str | None]:
-    """Free text: redact the whole value (bounded by the body cap), then cut."""
+    """Short free text (task subjects, cwd names, subagent descriptions): the
+    full preview redaction plus the rules above, over the whole value (bounded
+    by the body cap), then the cut. One redactor for every free-text field, so
+    none is weaker than the previews (round-2 review: descriptions leaked 18
+    of the 32 fixture secrets through the short rules alone)."""
 
     def clean(v: Any) -> str | None:
+        from api.fleet_redact import redact_preview
+
         if not isinstance(v, str):
             return None
-        v = _plain(v).strip()
+        # Redact while the line breaks are still there (some rules are
+        # line-based: a YAML Secret's data block, .netrc), then flatten.
+        v = _plain(redact_preview(_plain_keep_lines(v))).strip()
         return _cut(redact(v), limit) or None
 
     return clean
@@ -466,7 +474,11 @@ def apply_event(s: FleetSession, ev: CleanEvent) -> None:
     elif t in ("tool", "tool.started", "tool.finished"):
         if "tool_name" in p and _newer(ev.ts, s.tool_at):
             s.last_tool, s.tool_at = p["tool_name"], ev.ts
-        _set_state(s, "working", ev.ts)
+        # PreToolUse and the permission prompt's Notification are separate
+        # async hooks, so a tool.started can be stamped at or after the
+        # needs_input it precedes. Only a finish clears needs_you (Hearth, #31).
+        if not (t == "tool.started" and s.state == "needs_you"):
+            _set_state(s, "working", ev.ts)
     elif t in ("subagent.started", "subagent.stopped"):
         _subagent(s, ev, started=t == "subagent.started")
         # needs_you clears only on the next turn.* or tool event.

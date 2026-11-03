@@ -48,12 +48,33 @@ def _post(client, token, events):
                        json={"events": events})
 
 
+def _login_tls(handle):
+    """Signed in over the TLS listener: activity reads are TLS-only (Hearth, #31)."""
+    from tests.test_fleet import PASSWORD
+
+    from fastapi.testclient import TestClient
+
+    from api.main import app
+
+    class TLSClient(TestClient):
+        # TestClient joins socket paths onto ws://; a viewer's socket is wss,
+        # which is also what lets the jar send the Secure session cookie.
+        def websocket_connect(self, url, *a, **kw):  # type: ignore[no-untyped-def]
+            return super().websocket_connect(
+                "wss://testserver" + url if url.startswith("/") else url, *a, **kw)
+
+    c = TLSClient(app, base_url="https://testserver")
+    r = c.post("/v1/auth/login", json={"handle": handle, "password": PASSWORD})
+    assert r.status_code == 200, r.text
+    return c
+
+
 def _viewer(app_client, handle, monkeypatch):
     from api.config import get_settings
 
     _human(handle)
     monkeypatch.setattr(get_settings(), "admin_handles", handle)
-    return _login(app_client, handle)
+    return _login_tls(handle)
 
 
 def _session_row(sid):
@@ -124,7 +145,7 @@ def test_loopback_without_tls_is_allowed(app_client, activity_on):
 
     from api.routes.fleet import activity_transport
 
-    req = SimpleNamespace(url=SimpleNamespace(scheme="http"),
+    req = SimpleNamespace(url=SimpleNamespace(scheme="http"), headers={},
                           client=SimpleNamespace(host="127.0.0.1"))
     assert activity_transport(req) is None
     req.client.host = "::1"
@@ -132,6 +153,12 @@ def test_loopback_without_tls_is_allowed(app_client, activity_on):
     for host in ("10.1.2.3", "testclient", "", "127.0.0.1.evil"):
         req.client.host = host
         assert activity_transport(req) == "activity needs TLS", host
+    # Through a proxy, client.host is what X-Forwarded-For said: a forwarded
+    # 127.0.0.1 is not a loopback client (round-2 security review).
+    req.client.host = "127.0.0.1"
+    for h in ({"x-forwarded-for": "127.0.0.1"}, {"x-forwarded-proto": "http"}):
+        req.headers = h
+        assert activity_transport(req) == "activity needs TLS", h
 
 
 # --- Calls ----------------------------------------------------------------------
@@ -268,7 +295,7 @@ def test_named_viewer_list_overrides_admins(app_client, activity_on, monkeypatch
     row = _session_row(sid)
     admin = _viewer(app_client, "fa-admin", monkeypatch)
     _human("fa-named-viewer")
-    named = _login(app_client, "fa-named-viewer")
+    named = _login_tls("fa-named-viewer")
     monkeypatch.setattr(get_settings(), "fleet_viewers", "fa-named-viewer")
     assert named.get(f"/v1/fleet/sessions/{row}/timeline").status_code == 200
     assert admin.get(f"/v1/fleet/sessions/{row}/timeline").status_code == 403
@@ -606,7 +633,7 @@ def test_expands_record_click_or_follow(app_client, activity_on, monkeypatch):
     viewer.get(f"/v1/fleet/calls/{c.id}", params={"via": "follow"})
     assert viewer.get(f"/v1/fleet/calls/{c.id}", params={"via": "other"}).status_code == 422
     with SessionFactory() as db:
-        vias = sorted(a.audit_metadata["via"] for a in db.query(AuditLog).filter_by(target_id=c.id))
+        vias = sorted(a.audit_metadata["via_client_reported"] for a in db.query(AuditLog).filter_by(target_id=c.id))
     assert vias == ["click", "follow"]
 
 
@@ -727,3 +754,246 @@ def test_ws_recheck_error_asks_the_client_to_reconnect(app_client, monkeypatch):
         th.start()
         th.join(10)
         assert got.get("code") == 1011
+
+
+# --- Round 2 (adversarial and security reviews at 5683501) ---------------------
+
+
+def test_reads_are_tls_only_with_a_note_for_plain_viewers(app_client, activity_on, monkeypatch):
+    """Hearth's ruling: activity reads are held to TLS too. A viewer on the
+    plain listener gets 403 on the expands and timeline, no subagent tree, no
+    activity frames, and a one-line note saying where activity is."""
+    from api.config import get_settings
+
+    tok = _agent("fa-plain")
+    sid = "s-" + uuid.uuid4().hex
+    _post(_tls(), tok, [_start(sid, "u1", "ls"),
+                        _ev("message", sid, payload={"message_id": "m1", "text": "hi"})])
+    (c,) = _calls(sid)
+    _human("fa-plain-viewer")
+    monkeypatch.setattr(get_settings(), "admin_handles", "fa-plain-viewer")
+    monkeypatch.setattr(get_settings(), "fleet_activity_url", "https://synapse.example.ts.net")
+    plain = _login(app_client, "fa-plain-viewer")
+    row = _session_row(sid)
+    for path in (f"/v1/fleet/sessions/{row}/timeline", f"/v1/fleet/calls/{c.id}"):
+        r = plain.get(path)
+        assert r.status_code == 403 and r.json()["detail"] == "activity needs TLS", path
+    agents = plain.get("/v1/fleet/agents").json()
+    assert agents["activity"] is False
+    assert agents["activity_note"] == "Activity is available over https at https://synapse.example.ts.net"
+    assert all("subagents" not in a for a in agents["agents"])
+    with plain.websocket_connect("/v1/fleet/ws") as ws:
+        assert ws.receive_json()["activity"] is False
+    tls = _login_tls("fa-plain-viewer")
+    assert tls.get(f"/v1/fleet/calls/{c.id}").status_code == 200
+    assert tls.get("/v1/fleet/agents").json()["activity_note"] is None
+
+
+def test_session_cookie_is_secure_over_tls_only(app_client):
+    from fastapi.testclient import TestClient
+
+    from api.main import app
+    from tests.test_fleet import PASSWORD
+
+    _human("fa-cookie")
+    body = {"handle": "fa-cookie", "password": PASSWORD}
+    tls = TestClient(app, base_url="https://testserver").post("/v1/auth/login", json=body)
+    assert "secure" in tls.headers["set-cookie"].lower()
+    plain = TestClient(app).post("/v1/auth/login", json=body)
+    assert "secure" not in plain.headers["set-cookie"].lower()
+
+
+def test_error_column_holds_a_full_failure_preview():
+    """Postgres refused a 16 KB error in VARCHAR(500) and lost the batch; SQLite
+    never checks lengths, so check the column type itself."""
+    from sqlalchemy import Text
+
+    from api.models import FleetCall
+
+    assert isinstance(FleetCall.__table__.c.error.type, Text)
+
+
+@pytest.mark.parametrize("case", json.loads(
+    (__import__("pathlib").Path(__file__).parent / "fixtures/fleet_secrets.json").read_text()
+)["secret"], ids=lambda c: c["name"])
+def test_subagent_descriptions_get_the_full_redaction(case):
+    from api.fleet import clean_event
+
+    ev = clean_event({"type": "subagent.started", "session_id": "s1", "agent_id": "a1",
+                      "payload": {"agent_type": "x", "description": case["input"]}}, _now())
+    assert case["leak"] not in (ev.payload.get("description") or "")
+
+
+def test_preview_cut_comes_after_redaction():
+    """A secret across the head/tail cut must be redacted whole, not cut into
+    pieces too short to match."""
+    from api.fleet import TRUNCATED, _preview
+
+    limit = 400
+    keep = limit - len(TRUNCATED)
+    head = keep * 3 // 4
+    secret = "glpat-" + "Ab3dEfGh1jKlMn0pQrSt" * 2
+    text = "x " * ((head - 10) // 2) + secret + " " + "y " * 2000
+    out = _preview(limit)(text)
+    assert "Ab3dEfGh1jKl" not in out and "glpat-Ab" not in out
+
+
+def test_previews_drop_zero_width_and_bidi_characters():
+    from api.fleet import _preview
+
+    out = _preview(4096)("ls​ -la‮\nok")
+    assert out == "ls -la\nok"
+
+
+def test_proxy_trust_is_never_everything():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    entry = (root / "scripts/entrypoint.sh").read_text()
+    assert '--forwarded-allow-ips="${SYNAPSE_FORWARDED_ALLOW_IPS:-127.0.0.1}"' in entry
+    for f in ("docker-compose.yml", "docker-compose.prod.yml", "scripts/entrypoint.sh"):
+        text = (root / f).read_text()
+        assert "forwarded-allow-ips='*'" not in text and 'FORWARDED_ALLOW_IPS:-*' not in text, f
+        assert "FORWARDED_ALLOW_IPS=*" not in text and 'FORWARDED_ALLOW_IPS: "*"' not in text, f
+
+
+def test_only_humans_can_view(monkeypatch):
+    from types import SimpleNamespace
+
+    from api.config import get_settings
+    from api.fleet_activity import can_view
+
+    monkeypatch.setattr(get_settings(), "fleet_viewers", "someone")
+    assert can_view(SimpleNamespace(kind="human", handle="Someone"))
+    assert not can_view(SimpleNamespace(kind="agent", handle="someone"))
+
+
+def test_budget_is_thread_safe_and_exact(monkeypatch):
+    import threading
+
+    from api.config import get_settings
+    from api.fleet_activity import Budget
+
+    monkeypatch.setattr(get_settings(), "fleet_activity_mb_per_hour", 1)
+    b = Budget()
+    errors: list[BaseException] = []
+    ok = [0]
+    lock = threading.Lock()
+
+    def worker() -> None:
+        try:
+            for _ in range(2000):
+                if b.charge("acct", 100, 0.0):
+                    with lock:
+                        ok[0] += 1
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    ts = [threading.Thread(target=worker) for _ in range(8)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert not errors
+    assert ok[0] == 1024 * 1024 // 100  # exactly the cap, never over
+    assert b.charge("acct", 100, 3600.0)  # the window rolls off
+
+
+def test_budget_is_charged_before_redaction(app_client, activity_on, monkeypatch):
+    """Over budget, an event is refused before its text is redacted, so the
+    budget bounds that work, not only storage."""
+    from api import fleet
+    from api.fleet_activity import budget
+
+    monkeypatch.setattr(budget, "charge", lambda *a, **k: False)
+    seen: list[str] = []
+    real = fleet.clean_event
+
+    def spy(raw, *a, **k):  # type: ignore[no-untyped-def]
+        seen.append(raw.get("type"))
+        return real(raw, *a, **k)
+
+    monkeypatch.setattr(fleet, "clean_event", spy)
+    tok = _agent("fa-budget-pre")
+    sid = "s-" + uuid.uuid4().hex
+    body = _post(_tls(), tok, [_finish(sid, "u1", "o" * 5000), _ev("turn.started", sid)]).json()
+    assert body["rejected"] == [{"index": 0, "reason": "activity budget exceeded for this agent this hour"}]
+    assert seen == ["turn.started"]
+
+
+def test_preview_bytes_cost_rate_tokens(app_client, activity_on, monkeypatch):
+    from api import fleet
+    from api.routes import fleet as fleet_routes
+
+    monkeypatch.setattr(fleet_routes, "limiter", fleet.RateLimiter(burst=10, refill=0.01))
+    tok = _agent("fa-bytes")
+    sid = "s-" + uuid.uuid4().hex
+
+    def post(events):  # no _post: that clears the shared limiter
+        return _tls().post("/v1/fleet/events", headers={"authorization": f"Bearer {tok}"},
+                           json={"events": events})
+
+    # 1 + 12 KB / 4 KB = 4 tokens; then 1 + 24 KB / 4 KB = 7 > the 6 left.
+    assert post([_finish(sid, "u1", "o" * 12288)]).status_code == 202
+    assert post([_finish(sid, "u2", "o" * 16384), _finish(sid, "u3", "o" * 8192)]).status_code == 429
+    assert post([_ev("turn.started", sid)]).status_code == 202
+
+
+def test_rows_never_move_forward_so_retention_holds(app_client, activity_on):
+    """A reporter re-sending a finish (or a subagent's events) must not keep a
+    row alive past retention: `at` is first seen and only moves back."""
+    from api.db import SessionFactory
+    from api.models import FleetSubagent
+
+    tok = _agent("fa-at")
+    sid = "s-" + uuid.uuid4().hex
+    t0 = _now() - timedelta(minutes=4)
+    _post(_tls(), tok, [_finish(sid, "u1", "a", ts=_iso(t0)),
+                        _ev("subagent.started", sid, agent_id="a1", ts=_iso(t0))])
+    _post(_tls(), tok, [_finish(sid, "u1", "b", ts=_iso(_now())),
+                        _ev("subagent.stopped", sid, agent_id="a1", ts=_iso(_now()))])
+    (c,) = _calls(sid)
+    assert c.at.replace(tzinfo=None) == t0.replace(tzinfo=None)
+    with SessionFactory() as db:
+        sub = db.query(FleetSubagent).filter_by(session_id=sid).one()
+        assert sub.at.replace(tzinfo=None) == t0.replace(tzinfo=None)
+
+
+def test_expand_audit_names_whose_data_was_read(app_client, activity_on, monkeypatch):
+    from api.db import SessionFactory
+    from api.models import Account, AuditLog
+
+    tok = _agent("fa-audit-owner")
+    sid = "s-" + uuid.uuid4().hex
+    _post(_tls(), tok, [_finish(sid, "u1", "out")])
+    (c,) = _calls(sid)
+    viewer = _viewer(app_client, "fa-audit-viewer", monkeypatch)
+    assert viewer.get(f"/v1/fleet/calls/{c.id}?via=follow").status_code == 200
+    with SessionFactory() as db:
+        owner = db.query(Account).filter_by(handle="fa-audit-owner").one()
+        (a,) = db.query(AuditLog).filter_by(target_id=c.id).all()
+        assert a.audit_metadata["owner_account_id"] == str(owner.id)
+        assert a.audit_metadata["session_row_id"] == _session_row(sid)
+        assert a.audit_metadata["via_client_reported"] == "follow"
+
+
+def test_tool_started_leaves_needs_you_alone(app_client, activity_on):
+    """Hearth's call on #31 (Plumb's question a): the start can be stamped at
+    or after the needs_input it precedes, so only a finish clears needs_you."""
+    from api.db import SessionFactory
+    from api.models import FleetSession
+
+    tok = _agent("fa-needs")
+    sid = "s-" + uuid.uuid4().hex
+    t0 = _now() - timedelta(seconds=30)
+    _post(_tls(), tok, [_ev("needs_input", sid, ts=_iso(t0),
+                            payload={"kind": "permission", "tool_name": "Bash"}),
+                        _start(sid, "u1", "rm -rf build", ts=_iso(t0 + timedelta(seconds=1)))])
+
+    def state():
+        with SessionFactory() as db:
+            return db.query(FleetSession).filter_by(session_id=sid).one().state
+
+    assert state() == "needs_you"
+    _post(_tls(), tok, [_finish(sid, "u1", "ok", ts=_iso(t0 + timedelta(seconds=5)))])
+    assert state() == "working"
