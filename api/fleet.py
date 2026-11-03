@@ -314,6 +314,8 @@ PAYLOAD_FIELDS: dict[str, dict[str, Callable[[Any], Any]]] = {
     "compact": {"phase": _choice("pre", "post")},
 }
 EVENT_TYPES = frozenset(PAYLOAD_FIELDS)
+# needs_input kinds that mean "waiting at the prompt", not "a person is needed".
+IDLE_KINDS = frozenset({"idle_prompt"})
 
 _SESSION_ID = re.compile(f"{_ID}{{1,128}}")
 _machine = _token(64, r"[A-Za-z0-9._-]")
@@ -505,7 +507,14 @@ def apply_event(s: FleetSession, ev: CleanEvent) -> None:
         if tid:
             s.open_tasks = [x for x in (s.open_tasks or []) if x.get("task_id") != tid]
     elif t == "needs_input":
-        if _set_state(s, "needs_you", ev.ts):
+        if p.get("kind") in IDLE_KINDS:
+            # Claude Code's idle_prompt fires after ~60 s waiting at the
+            # prompt: an always-on agent's normal idle, not a person needed
+            # (Hearth, from Clint's first look at the board). A real prompt
+            # already pending stays.
+            if s.state != "needs_you":
+                _set_state(s, "idle", ev.ts)
+        elif _set_state(s, "needs_you", ev.ts):
             s.needs_kind = p.get("kind")
             s.needs_tool = p.get("tool_name")
     elif t == "status":
