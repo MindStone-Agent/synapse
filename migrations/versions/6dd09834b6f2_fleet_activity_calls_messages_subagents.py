@@ -89,6 +89,10 @@ def upgrade() -> None:
         batch_op.create_index(batch_op.f('ix_fleet_subagents_at'), ['at'], unique=False)
 
     # ### end Alembic commands ###
+    # Fleet activity reads need a session signed in over TLS (round 3).
+    with op.batch_alter_table('human_sessions', schema=None) as batch_op:
+        batch_op.add_column(sa.Column('created_over_tls', sa.Boolean(),
+                                      server_default=sa.false(), nullable=False))
     # Names widen to 128 (MCP tool names run past 70; #144 review).
     with op.batch_alter_table('fleet_sessions', schema=None) as batch_op:
         for col in ('model', 'needs_tool', 'last_tool'):
@@ -98,6 +102,8 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """Downgrade schema."""
+    with op.batch_alter_table('human_sessions', schema=None) as batch_op:
+        batch_op.drop_column('created_over_tls')
     # Postgres refuses this if a stored name is over 64; clear or cut those first.
     with op.batch_alter_table('fleet_sessions', schema=None) as batch_op:
         for col in ('model', 'needs_tool', 'last_tool'):

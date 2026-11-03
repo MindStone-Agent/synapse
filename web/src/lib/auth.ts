@@ -43,6 +43,11 @@ export function useLogout() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: () => api<{ status: string }>('/v1/auth/logout', { method: 'POST' }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['auth', 'me'] }),
+    // Drop everything cached for this person (Fleet activity included), so the
+    // next sign-in on this tab fetches, and is audited, for itself.
+    onSuccess: () => {
+      qc.clear()
+      void qc.invalidateQueries({ queryKey: ['auth', 'me'] })
+    },
   })
 }

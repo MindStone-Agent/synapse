@@ -144,6 +144,9 @@ export function useCallDetail(
     queryFn: ({ signal }) => api<CallDetail>(`/v1/fleet/calls/${id}?via=${via}`, { signal }),
     enabled,
     staleTime: Infinity,
+    // Gone as soon as nothing shows it: a later reader fetches (and is
+    // audited) for themselves, not from this cache.
+    gcTime: 0,
   })
 }
 
@@ -153,6 +156,9 @@ export function useMessageDetail(id: string, enabled: boolean) {
     queryFn: ({ signal }) => api<{ text: string }>(`/v1/fleet/messages/${id}`, { signal }),
     enabled,
     staleTime: Infinity,
+    // Gone as soon as nothing shows it: a later reader fetches (and is
+    // audited) for themselves, not from this cache.
+    gcTime: 0,
   })
 }
 

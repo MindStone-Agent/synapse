@@ -33,10 +33,10 @@ from fastapi import (
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
-from starlette.requests import HTTPConnection
 
 from api import fleet, fleet_activity
 from api.auth.dependency import SESSION_COOKIE_NAME, AuthContext, _resolve_session, get_current_auth
+from api.auth.transport import secure_transport
 from api.config import get_settings
 from api.db import SessionFactory, get_session
 from api.models import FleetCall, FleetMessage
@@ -119,24 +119,6 @@ def activity_transport(request: Request) -> str | None:
     if not get_settings().fleet_activity:
         return "activity disabled"
     return None if secure_transport(request) else "activity needs TLS"
-
-
-def secure_transport(conn: HTTPConnection) -> bool:
-    """Over TLS (https, or wss for the socket), or a direct loopback client.
-
-    Reads are held to this as well as ingest (Hearth, #31 round 2): activity
-    is commands and their output, so it doesn't go back out in the clear
-    either. Loopback counts only with no X-Forwarded-* header: through a
-    proxy, client.host is what X-Forwarded-For said, not who connected."""
-    if conn.url.scheme in ("https", "wss"):
-        return True
-    if "x-forwarded-for" in conn.headers or "x-forwarded-proto" in conn.headers:
-        return False
-    host = conn.client.host if conn.client else ""
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 def activity_note(account: object, secure: bool) -> str | None:
@@ -245,7 +227,7 @@ def _viewer(ctx: AuthContext) -> AuthContext:
 
 def require_viewer(request: Request, ctx: AuthContext = Depends(require_human)) -> AuthContext:
     _viewer(ctx)
-    if not secure_transport(request):
+    if not (secure_transport(request) and ctx.session_tls):
         raise HTTPException(status_code=403, detail="activity needs TLS")
     return ctx
 
@@ -260,7 +242,7 @@ def list_agents(
     latest), the others as previous sessions, and for activity viewers the
     current session's subagent tree."""
     now = fleet.now_utc()
-    secure = secure_transport(request)
+    secure = secure_transport(request) and ctx.session_tls
     viewer = fleet_activity.can_view(ctx.account) and secure
     by_handle: dict[str, list[dict[str, object]]] = {}
     for c in fleet.board(db, now, include_ended=True):
@@ -404,7 +386,8 @@ async def fleet_stream(websocket: WebSocket) -> None:
         if ctx.account.kind != "human":
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="humans only")
             return
-        viewer = fleet_activity.can_view(ctx.account) and secure_transport(websocket)
+        viewer = (fleet_activity.can_view(ctx.account) and secure_transport(websocket)
+                  and ctx.session_tls)
     finally:
         db.close()
 
@@ -482,7 +465,7 @@ def _session_access(raw_session: str) -> bool | None:
             return None
         if ctx.account.kind != "human":
             return None
-        return fleet_activity.can_view(ctx.account)
+        return fleet_activity.can_view(ctx.account) and ctx.session_tls
 
 
 async def prune_loop() -> None:

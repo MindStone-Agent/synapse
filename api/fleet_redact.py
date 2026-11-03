@@ -36,7 +36,7 @@ EXTRA: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?im)(?<![A-Za-z0-9-])(x-[a-z0-9-]{0,40}(?:key|token|secret|auth)[ \t]{0,8}:[ \t]{0,8})[^\r\n]{1,4096}"), r"\1" + _R),
     # .env-style NAME=value or NAME: value where NAME contains SECRET, TOKEN,
     # KEY, PASS or PWD, at any value length (scrub() has a length floor).
-    (re.compile(r"(?<![A-Za-z0-9_])((?:export[ \t]{1,8})?[A-Z0-9_]{0,64}(?:SECRET|TOKEN|KEY|PASS|PWD)[A-Z0-9_]{0,64}[ \t]{0,8}[=:][ \t]{0,8}[\"']?)(?!\[REDACTED)[^\s\"']{1,4096}"), r"\1" + _R),
+    (re.compile(r"(?<![A-Za-z0-9_])(?!(?:SECRET|TOKEN|KEY|PASS|PWD)[ \t]{0,8}:)((?:export[ \t]{1,8})?[A-Z0-9_]{0,64}(?:SECRET|TOKEN|KEY|PASS|PWD)[A-Z0-9_]{0,64}[ \t]{0,8}[=:][ \t]{0,8}[\"']?)(?!\[REDACTED)[^\s\"']{1,4096}"), r"\1" + _R),
     # The same names in lower case, as compound keys (db_password=, secret_key_base:).
     (re.compile(r"(?i)(?<![A-Za-z0-9_])([a-z0-9]{1,32}_(?:password|passwd|secret|token|key)(?:_[a-z0-9]{1,32}){0,3}[ \t]{0,8}[=:][ \t]{0,8}[\"']?)(?!\[REDACTED)[^\s\"']{1,4096}"), r"\1" + _R),
     # kubeconfig and similar: client-key-data:, token-data:, *-secret-data:.
@@ -69,12 +69,36 @@ EXTRA: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(\bredis-cli\b[^\n]{0,160}?[ \t]-a[ \t]{1,8})([^\s'\"]{1,256})"), r"\1" + _R),
     (re.compile(r"(\bcurl\b[^\n]{0,200}?[ \t](?:-u|--user)(?:[ \t]{1,8}|=)['\"]?[^\s:'\"]{1,128}:)([^\s'\"]{1,256})"), r"\1" + _R),
     (re.compile(r"(\bmysql(?:dump|admin)?\b[^\n]{0,200}?[ \t]-p)(['\"])[^'\"\n]{1,256}\2"), r"\1\2" + _R + r"\2"),
-    # .netrc password lines and .pgpass lines (host:port:db:user:password).
-    (re.compile(r"(?im)((?:^|\bmachine[ \t]+\S{1,253}[^\n]{0,200}?)[ \t]*\bpassword[ \t]+)(?![:=])(?!\[REDACTED)\S{1,256}"), r"\1" + _R),
-    (re.compile(r"(?m)^([^:\s]{1,253}:(?:[0-9]{1,5}|\*):[^:\s]{1,128}:[^:\s]{1,128}:)(?!\[REDACTED)\S{1,256}$"), r"\1" + _R),
-    # YAML/INI keys at the start of a line, any value length (token: abc), and
-    # an unquoted multi-word password. Type names (password: string) survive.
-    (re.compile(r"(?im)^([ \t]{0,32}-?[ \t]{0,4}(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key)[ \t]{0,8}:[ \t]{0,8}['\"]?)(?!\[REDACTED)(?!(?:string|str|int|number|bool|boolean|null|none|any|unknown|undefined|optional|true|false)\b)[^\s'\"]{1,4096}(?:[ \t]{1,8}[^\s|\[\](){}<>=,;'\"]{1,256}){0,8}"), r"\1" + _R),
+    # .netrc: the one-line form (machine ... password X), and a password line
+    # on its own (the multi-line form): only "password <one token>" alone on
+    # its line, so prose ("password reset email sent") survives.
+    (re.compile(r"(?i)(\bmachine[ \t]+\S{1,253}[^\n]{0,200}?[ \t]\bpassword[ \t]+)(?![:=])(?!\[REDACTED)\S{1,256}"), r"\1" + _R),
+    (re.compile(r"(?im)^([ \t]*password[ \t]+)(?![:=])(?!\[REDACTED)\S{1,256}([ \t]*)$"), r"\1" + _R + r"\2"),
+    # .pgpass: exactly host:port:db:user:password (an IPv6 address has more
+    # fields, so it doesn't match).
+    (re.compile(r"(?m)^([^:\s]{1,253}:(?:[0-9]{1,5}|\*):[^:\s]{1,128}:[^:\s]{1,128}:)(?!\[REDACTED)[^:\s]{1,256}$"), r"\1" + _R),
+    # YAML/INI secret keys at the start of a line with a single value of any
+    # length, alone on the line (token: abc12; not "token: The API token
+    # ..."), and a multi-word value for password keys only. Type names
+    # (password: string) survive.
+    (re.compile(r"(?im)^([ \t]{0,32}-?[ \t]{0,4}(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key)[ \t]{0,8}:[ \t]{0,8}['\"]?)(?!\[REDACTED)(?!(?:string|str|int|number|bool|boolean|null|none|any|unknown|undefined|optional|true|false)\b)[^\s'\"]{1,4096}(['\"]?[ \t]*)$"), r"\1" + _R + r"\2"),
+    (re.compile(r"(?im)^([ \t]{0,32}-?[ \t]{0,4}(?:password|passwd|passphrase)[ \t]{0,8}:[ \t]{0,8})(?!\[REDACTED)(?!(?:string|str|int|number|bool|boolean|null|none|any|unknown|undefined|optional|true|false)\b)[^\s|\[\](){}<>=,;'\"]{1,256}(?:[ \t]{1,8}[^\s|\[\](){}<>=,;'\"]{1,256}){1,8}[ \t]*$"), r"\1" + _R),
+    # Round 3: more vendor tokens and key formats.
+    (re.compile(r"(?<![A-Za-z0-9])AGE-SECRET-KEY-1[0-9A-Z]{58}"), "[REDACTED-AGE-KEY]"),
+    (re.compile(r"(?im)^([ \t]*(?:PrivateKey|PresharedKey)[ \t]{0,8}=[ \t]{0,8})[A-Za-z0-9+/]{40,44}={0,2}"), r"\1" + _R),
+    (re.compile(r"(?<![A-Za-z0-9])do[opr]_v1_[0-9a-f]{64}"), "[REDACTED-DIGITALOCEAN-TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9])shp(?:at|ss|ca|pa)_[0-9a-fA-F]{32}"), "[REDACTED-SHOPIFY-TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9])pypi-[A-Za-z0-9_\-]{50,256}"), "[REDACTED-PYPI-TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9])ATATT[A-Za-z0-9_\-=]{50,512}"), "[REDACTED-ATLASSIAN-TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9])PMAK-[0-9a-f]{24}-[0-9a-f]{34}"), "[REDACTED-POSTMAN-KEY]"),
+    # Round 3: command-line passwords.
+    (re.compile(r"(\bhtpasswd\b[^\n]{0,80}?[ \t]-[a-zA-Z]{0,4}b[a-zA-Z]{0,4}[ \t]{1,8}(?:-[A-Za-z][ \t]{1,8}){0,3}\S{1,256}[ \t]{1,8}\S{1,128}[ \t]{1,8})(['\"]?)[^\s'\"]{1,256}\2"), r"\1\2" + _R + r"\2"),
+    (re.compile(r"(?i)(\bopenssl\b[^\n]{0,200}?[ \t]-pass(?:in|out)?[ \t]{1,8}['\"]?(?:pass|env):)[^\s'\"]{1,256}"), r"\1" + _R),
+    (re.compile(r"(\bopenssl\b[^\n]{0,200}?[ \t]-k[ \t]{1,8})(['\"]?)[^\s'\"]{1,256}\2"), r"\1\2" + _R + r"\2"),
+    (re.compile(r"(\bsshpass\b[^\n]{0,40}?[ \t]-p[ \t]{0,8})(['\"])[^'\"\n]{1,256}\2"), r"\1\2" + _R + r"\2"),
+    (re.compile(r"(\becho[ \t]{1,8}(?:-[ne][ \t]{1,8})?)(['\"]?)[^\s'\"|]{1,256}\2([ \t]{0,8}\|[ \t]{0,8}sudo\b[^\n]{0,40}?[ \t]-S\b)"), r"\1\2" + _R + r"\2\3"),
+    # Round 3: JSON keys naming a secret, any value (punctuation, short).
+    (re.compile(r"(?i)(\"[A-Za-z0-9_\-]{0,40}(?:secret|password|passwd|passphrase|token|api[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret)(?:[_-]?(?:value|data|b64|base64))?\"[ \t]{0,8}:[ \t]{0,8}\")(?!\[REDACTED)(?:[^\"\\\n]|\\.){1,4096}\""), r"\1" + _R + "\""),
 ]
 
 
@@ -102,7 +126,40 @@ def _key_tail(text: str) -> str:
 
 
 _CHUNK = 1024
-_PROPAGATE_MAX = 32
+_SEAM = 512
+_PROPAGATE_MAX = 64
+
+_PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_PEM_END = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+# Key material as it appears raw or JSON-escaped (a service-account file).
+_PEM_BODY = re.compile(r"(?:[A-Za-z0-9+/=\s]|\\[nrt]){0,16384}")
+
+
+def _pem_blocks(text: str) -> str:
+    """Private-key blocks, found on the whole text before it's chunked (a
+    block is longer than a chunk). BEGIN to END when the END is within 16 KB;
+    otherwise BEGIN and the key material after it. Linear: the END is looked
+    for once per block, and never again once there is none."""
+    if "PRIVATE KEY-----" not in text:
+        return text
+    out, i, no_end = [], 0, False
+    while True:
+        m = _PEM_BEGIN.search(text, i)
+        if not m:
+            break
+        e = None if no_end else _PEM_END.search(text, m.end())
+        if e is None:
+            no_end = True
+        if e is not None and e.start() - m.end() <= 16384:
+            stop = e.end()
+        else:
+            body = _PEM_BODY.match(text, m.end())
+            stop = body.end() if body else m.end()
+        out.append(text[i:m.start()])
+        out.append("[REDACTED-PRIVATE-KEY]")
+        i = stop
+    out.append(text[i:])
+    return "".join(out)
 
 
 def _chunks(text: str) -> list[str]:
@@ -123,57 +180,121 @@ def _chunks(text: str) -> list[str]:
     return out
 
 
-def _scrub_bounded(text: str) -> str:
-    if len(text) <= _CHUNK:
-        return scrub_collect(text)[0]
-    parts, found = [], set()
-    for piece in _chunks(text):
-        clean, values = scrub_collect(piece)
-        parts.append(clean)
-        found |= values
-    text = "".join(parts)
-    for v in sorted((v for v in found if _propagatable(v)), key=len, reverse=True)[:_PROPAGATE_MAX]:
+_WORD = re.compile(r"[A-Za-z0-9_]+")
+
+
+def _propagate(text: str, found: set[str]) -> str:
+    """Remove every found secret wherever else it appears whole (the
+    scrubber's own rule: at [A-Za-z0-9_] boundaries). A value of word
+    characters only is exactly a maximal word run there, so all of those go in
+    one pass with a set lookup; the rest (values with punctuation) take a
+    regex each, the longest _PROPAGATE_MAX of them."""
+    vals = {v for v in found if _propagatable(v)}
+    if not vals:
+        return text
+    words = {v for v in vals if _WORD.fullmatch(v)}
+    if words:
+        text = _WORD.sub(lambda m: _R if m.group(0) in words else m.group(0), text)
+    for v in sorted(vals - words, key=len, reverse=True)[:_PROPAGATE_MAX]:
         text = re.sub(r"(?<![A-Za-z0-9_])" + re.escape(v) + r"(?![A-Za-z0-9_])", _R, text)
     return text
 
 
-_SECRET_DATA_HDR = re.compile(r"^([ \t]*)(?:data|stringData):[ \t]*$")
+def _scrub_bounded(text: str) -> str:
+    """scrub(), kept linear. Private-key blocks go first, on the whole text.
+    Then the scrubber runs per chunk, and again on a window of _SEAM either
+    side of every cut, so a key and its value on either side of one (a
+    'password': at the end of a chunk) are seen together; right to left, so
+    the earlier cut positions stay put. Then the found values are removed
+    everywhere (_propagate)."""
+    text = _pem_blocks(text)
+    if len(text) <= _CHUNK:
+        clean, found = scrub_collect(text)
+        return _propagate(clean, found)
+    parts, found, cuts, pos = [], set(), [], 0
+    for piece in _chunks(text):
+        clean, values = scrub_collect(piece)
+        parts.append(clean)
+        found |= values
+        pos += len(clean)
+        cuts.append(pos)
+    text = "".join(parts)
+    for cut in reversed(cuts[:-1]):
+        lo, hi = max(0, cut - _SEAM), min(len(text), cut + _SEAM)
+        clean, values = scrub_collect(text[lo:hi])
+        text = text[:lo] + clean + text[hi:]
+        found |= values
+    return _propagate(text, found)
+
+
+_DOC_SPLIT = re.compile(r"(?m)^---[ \t]*$")
+_KIND_SECRET = re.compile(r"(?im)^[ \t]*\"?kind\"?[ \t]*:[ \t]*['\"]?Secret['\"]?[ \t]*,?[ \t]*$")
+_SECRET_DATA_HDR = re.compile(r"^([ \t]*)\"?(?:data|stringData)\"?[ \t]*:[ \t]*(\{)?[ \t]*$")
 _YAML_KV = re.compile(r"^([ \t]+[^\s:#][^:\n]{0,252}:[ \t]+)(\S.{0,65535})$")
+_JSON_KV = re.compile(r"^([ \t]*\"[^\"\n]{1,253}\"[ \t]*:[ \t]*\")((?:[^\"\\\n]|\\.){0,65535})(\",?[ \t]*)$")
 
 
-def _k8s_secret_data(text: str) -> str:
-    """Values under a `data:` / `stringData:` block (a Kubernetes Secret, or
-    `kubectl get secret -o yaml`) are secrets whatever their key is called
-    (tls.key, .dockerconfigjson). Only when the text says `kind: Secret`.
-    A line walk, so linear."""
-    if "kind: Secret" not in text or "ata:" not in text:
-        return text
-    lines = text.split("\n")
-    indent = None
+def _secret_doc(doc: str) -> str:
+    """One YAML/JSON document that is a Kubernetes Secret: every value under
+    its data: / stringData: block, whatever the key is called, including the
+    lines of a block scalar (.htpasswd: |) and JSON ("data": {...})."""
+    lines = doc.split("\n")
+    indent: int | None = None
+    json_block = False
     for i, line in enumerate(lines):
         if indent is not None:
             lead = len(line) - len(line.lstrip(" \t"))
-            if line.strip() and lead <= indent:
+            stripped = line.strip()
+            if json_block and stripped.startswith("}"):
+                indent, json_block = None, False
+                continue
+            if stripped and lead <= indent and not json_block:
                 indent = None
             else:
-                m = _YAML_KV.match(line)
-                if m and not m.group(2).startswith("[REDACTED"):
-                    lines[i] = m.group(1) + _R
+                if not stripped:
+                    continue
+                m = (_JSON_KV if json_block else _YAML_KV).match(line)
+                if m:
+                    if not m.group(2).startswith("[REDACTED"):
+                        tail = m.group(3) if json_block else ""
+                        lines[i] = m.group(1) + _R + tail
+                elif not stripped.startswith("[REDACTED"):
+                    # a block scalar's line, or a value on its own line
+                    lines[i] = line[:lead] + _R
                 continue
         m = _SECRET_DATA_HDR.match(line)
         if m:
-            indent = len(m.group(1))
+            indent, json_block = len(m.group(1)), m.group(2) is not None
     return "\n".join(lines)
 
 
-_B64_RUN = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{100,}={0,2}")
+def _k8s_secret_data(text: str) -> str:
+    """Values under a Secret's data: block (`kubectl get secret -o yaml|json`,
+    a manifest), per document, so a ConfigMap beside it keeps its values.
+    A line walk, so linear."""
+    if "ecret" not in text or "ata" not in text:
+        return text
+    docs = _DOC_SPLIT.split(text)
+    seps = _DOC_SPLIT.findall(text)
+    out = []
+    for k, doc in enumerate(docs):
+        out.append(_secret_doc(doc) if _KIND_SECRET.search(doc) else doc)
+        if k < len(seps):
+            out.append(seps[k])
+    return "".join(out)
+
+
+_B64_RUN = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{100,}={0,2}")
 
 
 def _long_b64(m: re.Match[str]) -> str:
     """A 100+ character base64 run with upper case, lower case and digits:
     past the scrubber's 100-character bare-token limit. Lowercase hex (git
-    and sha256 digests) has no upper case and survives."""
+    and sha256 digests) has no upper case and survives, and so does a path
+    (a / every few characters; base64 has one in 64)."""
     s = m.group(0)
+    if s.count("/") * 20 > len(s):
+        return s
     if any(c.isupper() for c in s) and any(c.islower() for c in s) and any(c.isdigit() for c in s):
         return "[REDACTED-KEY-MATERIAL]"
     return s

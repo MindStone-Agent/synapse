@@ -997,3 +997,107 @@ def test_tool_started_leaves_needs_you_alone(app_client, activity_on):
     assert state() == "needs_you"
     _post(_tls(), tok, [_finish(sid, "u1", "ok", ts=_iso(t0 + timedelta(seconds=5)))])
     assert state() == "working"
+
+
+def test_an_http_session_replayed_over_tls_unlocks_no_activity(app_client, activity_on, monkeypatch):
+    """Round-3 security review: a cookie issued in the clear on the LAN
+    listener (sniffable there), replayed over https, must not read activity:
+    the session itself has to have been signed in over TLS."""
+    from fastapi.testclient import TestClient
+
+    from api.config import get_settings
+    from api.main import app
+
+    tok = _agent("fa-replay")
+    sid = "s-" + uuid.uuid4().hex
+    _post(_tls(), tok, [_finish(sid, "u1", "secret output")])
+    (c,) = _calls(sid)
+    _human("fa-replay-viewer")
+    monkeypatch.setattr(get_settings(), "admin_handles", "fa-replay-viewer")
+    plain = _login(app_client, "fa-replay-viewer")
+    from api.auth.dependency import SESSION_COOKIE_NAME
+
+    stolen = plain.cookies.get(SESSION_COOKIE_NAME)
+    assert stolen
+    replay = TestClient(app, base_url="https://testserver", cookies={SESSION_COOKIE_NAME: stolen})
+    assert replay.get(f"/v1/fleet/calls/{c.id}").status_code == 403
+    assert replay.get("/v1/fleet/agents").json()["activity"] is False
+    with replay.websocket_connect("wss://testserver/v1/fleet/ws") as ws:
+        assert ws.receive_json()["activity"] is False
+    assert _login_tls("fa-replay-viewer").get(f"/v1/fleet/calls/{c.id}").status_code == 200
+
+
+def test_subagent_descriptions_are_budgeted_before_redaction(app_client, activity_on, monkeypatch):
+    from api.fleet_activity import budget
+
+    monkeypatch.setattr(budget, "charge", lambda *a, **k: False)
+    tok = _agent("fa-sub-budget")
+    sid = "s-" + uuid.uuid4().hex
+    body = _post(_tls(), tok, [_ev("subagent.started", sid, agent_id="a1",
+                                   payload={"agent_type": "x", "description": "d" * 200})]).json()
+    assert body["rejected"] == [{"index": 0, "reason": "activity budget exceeded for this agent this hour"}]
+
+
+def test_budget_holds_its_cap_under_preemption(monkeypatch):
+    """With the interpreter switching threads every microsecond, an unlocked
+    check-then-add admits past the cap (the round-3 reviewer saw 10486 for a
+    cap of 10485)."""
+    import sys
+    import threading
+
+    from api.config import get_settings
+    from api.fleet_activity import Budget
+
+    monkeypatch.setattr(get_settings(), "fleet_activity_mb_per_hour", 1)
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        for _ in range(3):
+            b = Budget()
+            ok = [0]
+            lock = threading.Lock()
+
+            def worker(b=b, ok=ok, lock=lock) -> None:
+                for _ in range(3000):
+                    if b.charge("acct", 100, 0.0):
+                        with lock:
+                            ok[0] += 1
+
+            ts = [threading.Thread(target=worker) for _ in range(8)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            assert ok[0] == 1024 * 1024 // 100
+    finally:
+        sys.setswitchinterval(old)
+
+
+def test_a_revived_subagent_keeps_its_first_seen_time(app_client, activity_on):
+    from api.db import SessionFactory
+    from api.models import FleetSubagent
+
+    tok = _agent("fa-revive-at")
+    sid = "s-" + uuid.uuid4().hex
+    t0 = _now() - timedelta(minutes=4)
+    _post(_tls(), tok, [_ev("turn.started", sid, ts=_iso(t0)),
+                        _ev("subagent.started", sid, agent_id="a1", ts=_iso(t0)),
+                        _ev("turn.ended", sid, ts=_iso(t0 + timedelta(seconds=5)))])
+    _post(_tls(), tok, [_finish(sid, "u9", "late", agent_id="a1", ts=_iso(_now()))])
+    with SessionFactory() as db:
+        sub = db.query(FleetSubagent).filter_by(session_id=sid).one()
+        assert sub.running and sub.at.replace(tzinfo=None) == t0.replace(tzinfo=None)
+
+
+def test_a_tls_session_over_a_plain_socket_gets_no_activity(app_client, activity_on, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from api.auth.dependency import SESSION_COOKIE_NAME
+    from api.main import app
+
+    tls = _viewer(app_client, "fa-tls-plain-ws", monkeypatch)
+    cookie = tls.cookies.get(SESSION_COOKIE_NAME)
+    plain = TestClient(app, cookies={SESSION_COOKIE_NAME: cookie})
+    with plain.websocket_connect("/v1/fleet/ws") as ws:
+        assert ws.receive_json()["activity"] is False
+    assert plain.get("/v1/fleet/agents").json()["activity"] is False

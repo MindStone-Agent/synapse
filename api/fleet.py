@@ -172,6 +172,9 @@ def _cut(v: str, limit: int) -> str:
     return head.rstrip()
 
 
+SHORT_TEXT_RAW_FACTOR = 4
+
+
 def _redacted(limit: int) -> Callable[[Any], str | None]:
     """Short free text (task subjects, cwd names, subagent descriptions): the
     full preview redaction plus the rules above, over the whole value (bounded
@@ -182,7 +185,10 @@ def _redacted(limit: int) -> Callable[[Any], str | None]:
     def clean(v: Any) -> str | None:
         from api.fleet_redact import redact_preview
 
-        if not isinstance(v, str):
+        if not isinstance(v, str) or len(v) > SHORT_TEXT_RAW_FACTOR * limit:
+            # Far over its cap: dropped whole, unread, so a 64 KB "subject"
+            # costs no redaction (round-3 security review: these fields
+            # aren't rate-charged like previews) and no half secret is kept.
             return None
         # Redact while the line breaks are still there (some rules are
         # line-based: a YAML Secret's data block, .netrc), then flatten.

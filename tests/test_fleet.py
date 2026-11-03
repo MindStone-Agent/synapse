@@ -1375,3 +1375,29 @@ def test_long_mcp_tool_names_are_kept():
     ev = clean_event({"type": "tool", "session_id": "s1",
                       "payload": {"tool_name": "x" * 129}}, _now())
     assert ev.payload == {}
+
+
+def test_short_free_text_far_over_its_cap_is_dropped_unread(monkeypatch):
+    """Round-3 security review: a 64 KB subject cost one rate token and about
+    240 ms of redaction. Far over its cap it's dropped whole, before any
+    redaction runs, so it costs nothing and leaves no half secret."""
+    from api import fleet, fleet_redact
+    from api.fleet import clean_event
+
+    calls = []
+    real = fleet_redact.redact_preview
+    monkeypatch.setattr(fleet_redact, "redact_preview", lambda v: calls.append(len(v)) or real(v))
+    big = " ".join(f"db_password=v{i:06x}" for i in range(3000))
+    for etype, field, extra in (("task.created", "subject", {"task_id": "t"}),
+                                ("subagent.started", "description", {})):
+        ev = clean_event({"type": etype, "session_id": "s1", "agent_id": "a1",
+                          "payload": {**extra, field: big}}, _now())
+        assert field not in ev.payload
+    ev = clean_event({"type": "session.started", "session_id": "s1",
+                      "payload": {"cwd_name": "/w/" + "d" * 4000}}, _now())
+    assert "cwd_name" not in ev.payload
+    assert calls == []
+    ok = clean_event({"type": "task.created", "session_id": "s1",
+                      "payload": {"task_id": "t", "subject": "word " * 96}}, _now())
+    assert ok.payload["subject"] and calls  # at the factor it's still redacted and cut
+    assert fleet.SHORT_TEXT_RAW_FACTOR == 4

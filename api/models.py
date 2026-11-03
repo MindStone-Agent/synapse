@@ -183,6 +183,12 @@ class HumanSession(Base):
     created_at: Mapped[datetime] = _ts_default()
     last_used_at: Mapped[datetime | None] = _ts_nullable()
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # Signed in over TLS (or a direct loopback client). Fleet activity reads
+    # need it as well as a TLS request, so a cookie issued in the clear on the
+    # LAN listener and replayed over https unlocks nothing (synapse#31).
+    created_over_tls: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.false()
+    )
 
 
 class Channel(Base):

@@ -36,11 +36,13 @@ class AuthContext:
         scopes: list[str] | None = None,
         via: str,
         token_id: object | None = None,
+        session_tls: bool = False,
     ) -> None:
         self.account = account
         self.scopes = scopes or []  # empty for humans (no scope-bound sessions)
         self.via = via  # "bearer" or "session"
         self.token_id = token_id  # AgentToken.id on the bearer path; None for humans
+        self.session_tls = session_tls  # the session was signed in over TLS (or loopback)
 
     def has_scope(self, scope: str) -> bool:
         if self.account.kind == "human":
@@ -136,7 +138,8 @@ def _resolve_session(raw: str, db: Session) -> AuthContext:
     sess.last_used_at = now
     db.commit()
 
-    return AuthContext(account=account, scopes=[], via="session")
+    return AuthContext(account=account, scopes=[], via="session",
+                       session_tls=bool(sess.created_over_tls))
 
 
 def require_scope(scope: str) -> Callable[[AuthContext], AuthContext]:

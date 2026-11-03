@@ -14,10 +14,10 @@ from api.auth.dependency import (
 )
 from api.auth.passwords import verify_password
 from api.auth.tokens import generate_token, sha256_hash
+from api.auth.transport import secure_transport
 from api.config import get_settings
 from api.db import get_session
 from api.models import Account, HumanSession
-
 
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
 
@@ -92,6 +92,7 @@ def login(
             account_id=account.id,
             session_hash=sha256_hash(raw_session),
             expires_at=expires,
+            created_over_tls=secure_transport(request),
         )
     )
     db.commit()

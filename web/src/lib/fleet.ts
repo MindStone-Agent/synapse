@@ -181,6 +181,11 @@ export function useFleet(includeEnded: boolean): {
     [qc, includeEnded],
   )
   const live = useSocket<FleetStreamEvent>('/v1/fleet/ws', { onEvent })
+  // A final close (1008: the session ended) or giving up: nothing confirms
+  // activity access any more, so what was fetched under it goes.
+  useEffect(() => {
+    if (live === 'closed') dropActivity(qc)
+  }, [live, qc])
 
   const needsYou = useQuery({
     queryKey: ['fleet', 'needs-you'] as const,

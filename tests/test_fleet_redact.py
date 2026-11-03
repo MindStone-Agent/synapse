@@ -63,6 +63,16 @@ ADVERSARIAL = [
     ("  k: v\n" * 8000) + "kind: Secret\ndata:\n",
     "kind: Secret\ndata:\n" + ("  k: " + "v" * 60 + "\n") * 900,
     "Ab1" * 21000,
+    # Round 3 rules.
+    "htpasswd -b " * 5000,
+    "openssl -passout pass:" * 2800,
+    "openssl -k " * 5800,
+    "echo 'x' | " * 5800,
+    '{"password": "' * 4500,
+    "PrivateKey = " * 5000,
+    "kind: Secret\ndata:\n" + "  .x: |\n" * 8000,
+    "kind: Secret\n---\n" * 4000,
+    "=" + "Ab1/" * 16000,
 ]
 
 
@@ -81,4 +91,73 @@ def test_a_secret_found_in_one_chunk_is_redacted_in_another():
     value = "Zq7Wx3Vb9Nm2Lk5Jh8"
     text = f"password={value}\n" + "ordinary output line\n" * 400 + f"echo {value}\n"
     assert len(text) > 4 * fleet_redact._CHUNK
+    assert value not in redact_preview(text)
+
+
+# Round 3 (security review at 0dd221c): context split across a chunk cut.
+SEAM_CASES = [
+    ("python dict", "{'password': 'Zq7Wx3Vb9Nm2Lk5'}", "Zq7Wx3Vb9Nm2Lk5"),
+    ("cli flag", "--password Zq7Wx3Vb9Nm2Lk5 ", "Zq7Wx3Vb9Nm2Lk5"),
+    ("url userinfo", "\"postgres://app:Zq7Wx3Vb9Nm2Lk5@db.local/x\"", "Zq7Wx3Vb9Nm2Lk5"),
+]
+
+
+@pytest.mark.parametrize("name,secret,leak", SEAM_CASES, ids=[c[0] for c in SEAM_CASES])
+def test_a_secret_across_a_chunk_cut_is_still_redacted(name, secret, leak):
+    from api import fleet_redact
+
+    words = "lorem ipsum dolor sit amet " * 200
+    minified = "a" * 3000
+    for filler in (words, minified):
+        for at in range(fleet_redact._CHUNK - 40, fleet_redact._CHUNK + 8):
+            text = filler[:at] + secret + filler[:600]
+            assert leak not in redact_preview(text), (name, at, filler[:5])
+
+
+def test_a_json_escaped_private_key_is_redacted_whole():
+    body = "\\n".join(("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" + "ab/cd+ef" * 4)[:64] for _ in range(26))
+    sa = ('{"type": "service_account", "private_key": "-----BEGIN PRIVATE KEY-----\\n'
+          + body + '\\n-----END PRIVATE KEY-----\\n", "client_email": "x@y"}')
+    for pad in (0, 300, 700, 1000):
+        out = redact_preview("z " * pad + sa)
+        assert "MIIEvQIBADANBgkq" not in out and "ab/cd+ef" not in out, pad
+
+
+def test_found_values_are_removed_everywhere_not_just_the_first_32():
+    head = "\n".join(f"DB{i}_PASSWORD=val{i}xq{i * 37}" for i in range(40))
+    text = head + "\n" + "filler line\n" * 300 + " ".join(f"val{i}xq{i * 37}" for i in range(40))
+    out = redact_preview(text)
+    assert not [i for i in range(40) if f"val{i}xq{i * 37}" in out]
+
+
+def test_pem_pass_takes_whole_blocks_and_stays_linear():
+    """The whole-text pass that runs before chunking (a key block is longer
+    than a chunk): BEGIN to END when there is one, else BEGIN and the key
+    material after it, raw or JSON-escaped."""
+    from api.fleet_redact import _pem_blocks
+
+    body = "\\n".join(["QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD"] * 40)
+    for block in (f"-----BEGIN PRIVATE KEY-----\\n{body}\\n-----END PRIVATE KEY-----",
+                  f"-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n{body}\n-----END RSA PRIVATE KEY-----",
+                  f"-----BEGIN EC PRIVATE KEY-----\\n{body}"):
+        out = _pem_blocks('{"k": "' + block + '", "next": "kept"}')
+        assert "QUJD" not in out and "ENCRYPTED" not in out and '"next": "kept"' in out, out[:80]
+    for text in ("-----BEGIN PRIVATE KEY-----" * 2400, "-----END PRIVATE KEY-----" * 2600,
+                 ("-----BEGIN PRIVATE KEY-----x-----END PRIVATE KEY-----") * 1200):
+        t = time.perf_counter()
+        _pem_blocks(text)
+        assert time.perf_counter() - t < 0.2
+
+
+def test_a_configmap_beside_a_secret_keeps_its_values():
+    text = ("apiVersion: v1\nkind: ConfigMap\ndata:\n  app.conf: listen 8080\n---\n"
+            "apiVersion: v1\nkind: Secret\ndata:\n  app.conf: c2VjcmV0dmFsdWU=\n")
+    out = redact_preview(text)
+    assert "listen 8080" in out and "c2VjcmV0dmFsdWU" not in out
+
+
+def test_a_punctuated_secret_is_removed_in_later_chunks_too():
+    """Values with punctuation take the per-value path in _propagate."""
+    value = "Zq7-Wx3.Vb9!Nm2Lk"
+    text = f"password={value}\n" + "ordinary output line\n" * 400 + f"echo {value} done\n"
     assert value not in redact_preview(text)
