@@ -15,6 +15,7 @@ Subcommands:
     list-accounts           list all accounts (handle, kind, archived)
     list-channels           list all channels
     list-tokens             list tokens for an agent (no raw values; only metadata)
+    check-admin-scopes      exit 1 if any unrevoked agent token grants admin:* (the API won't start)
 
 All commands operate against the engine configured by SYNAPSE_DATABASE_URL.
 """
@@ -30,6 +31,7 @@ from typing import Any
 from sqlalchemy import select
 
 from api.auth.passwords import hash_password
+from api.auth.scopes import AdminScopeRefused, refuse_admin_scopes, unrevoked_admin_tokens
 from api.auth.tokens import generate_token, sha256_hash
 from api.db import SessionFactory, engine
 from api.models import (
@@ -171,6 +173,10 @@ def cmd_issue_token(args: argparse.Namespace) -> int:
     scopes = [s.strip() for s in args.scopes.split(",") if s.strip()]
     if not scopes:
         raise SystemExit("--scopes must be a non-empty comma-separated list")
+    try:
+        refuse_admin_scopes(scopes)
+    except AdminScopeRefused as e:
+        raise SystemExit(str(e)) from None
 
     with SessionFactory() as session:
         acc = _account_by_handle(session, args.account.lower())
@@ -255,6 +261,10 @@ def cmd_onboard_agent(args: argparse.Namespace) -> int:
                 already.append(f"{ch.slug}({existing.role})")
             scopes.extend(f"channel:{ch.slug}:{verb}" for verb in verbs)
 
+        try:
+            refuse_admin_scopes(scopes)
+        except AdminScopeRefused as e:
+            raise SystemExit(str(e)) from None
         raw = generate_token()
         session.add(
             AgentToken(account_id=acc.id, token_hash=sha256_hash(raw), scopes=scopes)
@@ -531,7 +541,28 @@ def _build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--account", required=True)
     sp.set_defaults(fn=cmd_disable_push)
 
+    sub.add_parser(
+        "check-admin-scopes",
+        help="Exit 1 if any unrevoked agent token grants admin:* (the API refuses to start)",
+    ).set_defaults(fn=cmd_check_admin_scopes)
+
     return p
+
+
+def cmd_check_admin_scopes(_args: argparse.Namespace) -> int:
+    """The same check the API runs at startup, runnable before a deploy."""
+    with SessionFactory() as session:
+        bad = unrevoked_admin_tokens(session)
+    _print(
+        {
+            "ok": not bad,
+            "admin_tokens": [
+                {"id": tid, "account": handle, "scopes": scopes}
+                for tid, handle, scopes in bad
+            ],
+        }
+    )
+    return 1 if bad else 0
 
 
 def main(argv: list[str] | None = None) -> int:

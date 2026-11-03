@@ -42,7 +42,7 @@ class AccountOut(BaseModel):
 
 def _is_admin(ctx: AuthContext) -> bool:
     if ctx.account.kind == "agent":
-        return ctx.has_scope("admin:*")
+        return False  # agents are never admins (synapse#31)
     admins = get_settings().admin_handle_set()
     return ctx.account.handle.lower() in admins
 

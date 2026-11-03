@@ -35,20 +35,25 @@ class AuthContext:
         account: Account,
         scopes: list[str] | None = None,
         via: str,
+        token_id: object | None = None,
     ) -> None:
         self.account = account
         self.scopes = scopes or []  # empty for humans (no scope-bound sessions)
         self.via = via  # "bearer" or "session"
+        self.token_id = token_id  # AgentToken.id on the bearer path; None for humans
 
     def has_scope(self, scope: str) -> bool:
         if self.account.kind == "human":
             # Humans default to full access (channel-level RBAC enforced separately).
             return True
         # Wildcard support: "channel:*:read" satisfies "channel:team-ops:read".
+        # A scope that grants admin:* is never honoured for an agent
+        # (synapse#31): no agent token may carry one, and one that reached the
+        # table anyway (direct SQL, a restored backup) grants nothing.
         for granted in self.scopes:
-            if granted == scope or granted == "admin:*":
-                return True
-            if _scope_matches(granted, scope):
+            if granted in ("admin:*", "*") or _scope_matches(granted, "admin:*"):
+                continue
+            if granted == scope or _scope_matches(granted, scope):
                 return True
         return False
 
@@ -104,7 +109,7 @@ def _resolve_bearer(raw: str, db: Session) -> AuthContext:
     token.last_used_at = datetime.now(tz=timezone.utc)
     db.commit()
 
-    return AuthContext(account=account, scopes=token.scopes or [], via="bearer")
+    return AuthContext(account=account, scopes=token.scopes or [], via="bearer", token_id=token.id)
 
 
 def _resolve_session(raw: str, db: Session) -> AuthContext:
@@ -146,20 +151,20 @@ def require_scope(scope: str) -> Callable[[AuthContext], AuthContext]:
 
 
 def require_admin(ctx: AuthContext = Depends(get_current_auth)) -> AuthContext:
-    """System-admin gate.
+    """System-admin gate: humans whose handle is in SYNAPSE_ADMIN_HANDLES.
 
-    Humans: handle must appear in SYNAPSE_ADMIN_HANDLES (env-driven).
-    Agents: bearer token must include the `admin:*` scope.
+    Agents are never admins (synapse#31). An agent token carrying admin:* is
+    refused at issue time and stops the API from starting; this makes the rule
+    structural too, so a token that reached the table some other way (direct
+    SQL, a restored backup) still gets nothing here.
     """
     from api.config import get_settings
 
     if ctx.account.kind == "agent":
-        if not ctx.has_scope("admin:*"):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Agent token lacks admin:* scope",
-            )
-        return ctx
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Agents can't use the admin API",
+        )
 
     # Human path
     admins = get_settings().admin_handle_set()

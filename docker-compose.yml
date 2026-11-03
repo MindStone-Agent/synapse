@@ -18,8 +18,7 @@ services:
       SYNAPSE_BIND: 0.0.0.0:8000
       SYNAPSE_LOG_LEVEL: info
       # Comma-separated handles of humans allowed to hit /v1/admin/*.
-      # Override per-deploy. Agents go through the admin:* scope on
-      # their bearer token instead.
+      # Override per-deploy. Agents are never admins (synapse#31).
       SYNAPSE_ADMIN_HANDLES: ${SYNAPSE_ADMIN_HANDLES:-admin}
       # Named broadcast aliases — JSON, per-channel. See api/config.py
       # docstring for shape. `@channel` / `@everyone` always fans out to

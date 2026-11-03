@@ -211,6 +211,9 @@ export function AppLayout() {
               : { width: sidebarOpen ? sidebarWidth : undefined }
           }
         >
+          <nav className="flex flex-col gap-0.5 mb-6">
+            <SidebarLink to="/fleet" label="Fleet" />
+          </nav>
           <p
             className="text-[10px] uppercase tracking-[0.2em] mb-3"
             style={{ color: 'var(--muted)' }}

@@ -35,14 +35,25 @@ const MAX_BACKOFF_MS = 15_000
 // close) reaches us as an opaque close — without this cap we'd loop.
 const MAX_CONSECUTIVE_FAILURES = 5
 
-function wsUrl(slug: string): string {
+function wsUrl(path: string): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${proto}//${window.location.host}/v1/ws?channel=${encodeURIComponent(slug)}`
+  return `${proto}//${window.location.host}${path}`
 }
 
 export function useChannelStream(
   slug: string,
-  { enabled = true, onEvent }: UseChannelStreamOptions,
+  opts: UseChannelStreamOptions,
+): StreamStatus {
+  return useSocket(slug ? `/v1/ws?channel=${encodeURIComponent(slug)}` : '', opts)
+}
+
+/**
+ * The reconnecting socket behind useChannelStream, for any same-origin WS path
+ * (the Fleet board uses /v1/fleet/ws). An empty path means "not yet".
+ */
+export function useSocket<E = StreamEvent>(
+  path: string,
+  { enabled = true, onEvent }: { enabled?: boolean; onEvent: (event: E) => void },
 ): StreamStatus {
   const [status, setStatus] = useState<StreamStatus>('connecting')
   // onEvent ref so reconnect doesn't depend on the caller memoizing.
@@ -50,7 +61,7 @@ export function useChannelStream(
   onEventRef.current = onEvent
 
   useEffect(() => {
-    if (!enabled || !slug) return
+    if (!enabled || !path) return
 
     let ws: WebSocket | null = null
     let cancelled = false
@@ -62,7 +73,7 @@ export function useChannelStream(
       if (cancelled) return
       setStatus((s) => (s === 'open' ? s : 'connecting'))
       try {
-        ws = new WebSocket(wsUrl(slug))
+        ws = new WebSocket(wsUrl(path))
       } catch {
         scheduleReconnect()
         return
@@ -76,7 +87,7 @@ export function useChannelStream(
 
       ws.onmessage = (ev) => {
         try {
-          const data = JSON.parse(ev.data) as StreamEvent
+          const data = JSON.parse(ev.data) as E
           onEventRef.current(data)
         } catch {
           // Malformed frame — ignore, the protocol is JSON-only.
@@ -175,7 +186,7 @@ export function useChannelStream(
       }
       setStatus('closed')
     }
-  }, [slug, enabled])
+  }, [path, enabled])
 
   return status
 }

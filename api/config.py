@@ -33,6 +33,11 @@ class Settings(BaseSettings):
         description="Public origin. Used when sending links (e.g. magic-link emails) in v2.",
     )
 
+    # Fleet board (synapse#31): extra browser origins allowed on /v1/fleet/ws,
+    # comma-separated, for a dev proxy that rewrites Host (vite). Same-origin
+    # and SYNAPSE_BASE_URL are always allowed.
+    fleet_ws_origins: str = Field(default="")
+
     # Logging
     log_level: str = Field(default="info")
 
@@ -43,9 +48,8 @@ class Settings(BaseSettings):
     )
 
     # System-admin set — comma-separated handles. Humans whose handle
-    # appears here (case-insensitive) can hit /v1/admin/*. Agents need
-    # the `admin:*` scope on their bearer token. Read from
-    # SYNAPSE_ADMIN_HANDLES.
+    # appears here (case-insensitive) can hit /v1/admin/*. Agents never can
+    # (synapse#31). Read from SYNAPSE_ADMIN_HANDLES.
     admin_handles: str = Field(default="")
 
     def admin_handle_set(self) -> set[str]:
