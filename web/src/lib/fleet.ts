@@ -92,6 +92,9 @@ function replaySince(fresh: FleetCard[], seen: Map<string, Seen>, sentAt: number
   const byId = new Map(fresh.map((c) => [c.id, c]))
   for (const [id, s] of seen) {
     if (s.at < sentAt) continue
+    const polled = byId.get(id)
+    // The poll may already hold a newer copy than this socket update.
+    if (polled && ms(polled.last_event_at) > ms(s.card.last_event_at)) continue
     if (s.removed) byId.delete(id)
     else byId.set(id, s.card)
   }
@@ -107,6 +110,9 @@ type FleetStreamEvent = FleetSessionEvent | { type: 'hello'; channel: string }
 
 export function useFleet(includeEnded: boolean): {
   board: UseQueryResult<FleetBoard>
+  /** The Needs-you strip, from /v1/fleet/needs-you (its own per-agent cap and
+   * oldest-first order), kept current by the same socket. */
+  waiting: FleetCard[]
   live: StreamStatus
   now: number
   rules: StaleRules
@@ -139,6 +145,11 @@ export function useFleet(includeEnded: boolean): {
       const incoming = ev.session
       const removed = incoming.stored_state === 'ended' && !includeEnded
       seen.current.set(incoming.id, { card: incoming, removed, at: Date.now() })
+      qc.setQueryData<FleetCard[]>(['fleet', 'needs-you'], (prev) => {
+        if (!prev) return prev
+        const rest = prev.filter((s) => s.id !== incoming.id)
+        return incoming.stored_state === 'needs_you' ? [...rest, incoming] : rest
+      })
       qc.setQueryData<FleetBoard>(key, (prev) => {
         if (!prev) return prev
         const rest = prev.sessions.filter((s) => s.id !== incoming.id)
@@ -152,6 +163,19 @@ export function useFleet(includeEnded: boolean): {
   )
   const live = useSocket<FleetStreamEvent>('/v1/fleet/ws', { onEvent })
 
+  const needsYou = useQuery({
+    queryKey: ['fleet', 'needs-you'] as const,
+    queryFn: async ({ signal }) => {
+      const sentAt = Date.now()
+      const fresh = await api<{ sessions: FleetCard[] }>('/v1/fleet/needs-you', { signal })
+      const replayed = replaySince(fresh.sessions, seen.current, sentAt)
+      return replayed.filter((c) => c.stored_state === 'needs_you')
+    },
+    refetchInterval: POLL_MS,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+  })
+
   // Tick so "last seen" and stale states move without new data.
   const [tick, setTick] = useState(() => Date.now())
   useEffect(() => {
@@ -164,7 +188,11 @@ export function useFleet(includeEnded: boolean): {
     needsYouStaleAfterMs:
       (board.data?.needs_you_stale_after_s ?? NEEDS_YOU_STALE_AFTER_MS / 1000) * 1000,
   }
-  return { board, live, now: tick + skew, rules }
+  const now = tick + skew
+  const waiting = (needsYou.data ?? [])
+    .filter((c) => shownState(c, now, rules) === 'needs_you')
+    .sort((a, b) => ms(a.waiting_since) - ms(b.waiting_since))
+  return { board, waiting, live, now, rules }
 }
 
 export function ago(iso: string | null, now: number): string {

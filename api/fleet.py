@@ -59,7 +59,9 @@ FLEET_HUB_KEY = uuid.uuid5(uuid.NAMESPACE_URL, "synapse:fleet")
 # process lock serialises ingest: each batch's read-modify-write of a session
 # row happens alone, and the late-event guard and the counters hold when the
 # reporter's forked hooks post at the same moment. The SELECT also takes
-# FOR UPDATE, which is what keeps it correct on Postgres with more workers.
+# FOR UPDATE on a batch's existing rows, in sorted order, for Postgres with
+# more workers. That doesn't cover two batches creating the same new rows in
+# opposite orders, or the live count; more than one worker needs more work.
 _INGEST_LOCK = threading.Lock()
 
 
@@ -342,7 +344,9 @@ def apply_event(s: FleetSession, ev: CleanEvent) -> None:
     if t == "session.started":
         s.cwd_name = p.get("cwd_name", s.cwd_name)
         if "model" in p and _newer(ev.ts, s.status_at):
-            s.model = p["model"]  # a late start can't undo a newer /model
+            # A late start can't undo a newer /model, and a status older than
+            # this start can't undo it either.
+            s.model, s.status_at = p["model"], ev.ts
         # source=compact fires inside a running session (after a compaction):
         # same process, same turn, so the state and counters carry on.
         if p.get("source") != "compact" and _set_state(s, "idle", ev.ts):
@@ -413,6 +417,14 @@ def _is_live(s: FleetSession, now: datetime) -> bool:
     return s.state != "ended" and now - aware(s.last_event_at) <= stale_after(s.state)
 
 
+def _revives(s: FleetSession, ev: CleanEvent) -> bool:
+    """Would this event make a not-live row live? An ended row comes back only
+    on a new process's session.started; a stale one on anything but its end."""
+    if s.state == "ended":
+        return ev.type == "session.started" and ev.payload.get("source") != "compact"
+    return ev.type != "session.ended"
+
+
 def _live_count(db: Session, account_id: uuid.UUID, now: datetime) -> int:
     return int(
         db.execute(
@@ -469,9 +481,9 @@ def _ingest_once(db, account_id, events, now):  # type: ignore[no-untyped-def]
     for index, ev in events:
         s = rows.get(ev.session_id)
         if s is not None:
-            if not _is_live(s, now):
-                # Ended or stale: anything that would bring it back has to fit
-                # under the cap, the same as a new session.
+            if not _is_live(s, now) and _revives(s, ev):
+                # Ended or stale, and this event would bring it back: it has to
+                # fit under the cap, the same as a new session.
                 if live >= cap:
                     rejected.append({"index": index, "reason": TOO_MANY})
                     continue

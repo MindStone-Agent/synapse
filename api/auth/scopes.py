@@ -5,9 +5,10 @@ resetting human passwords. No agent needs that, so no agent token may carry
 it. One validator, used by every token-issuing path (the CLI and the admin
 API) and by the startup check, so the rule can't drift between them.
 
-"Grants admin" uses the same matcher the request path uses
-(`AuthContext.has_scope`), so a wildcard such as `*:*`, which that matcher
-treats as satisfying `admin:*`, is refused too.
+"Grants admin" uses the wildcard rule the request path matches scopes with
+(`_scope_matches`), so `*:*`, which that rule lets satisfy `admin:*`, is
+refused too. `AuthContext.has_scope` ignores such scopes on agent tokens, so
+one that reaches the table some other way still grants nothing.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ ADMIN_SCOPE = "admin:*"
 
 
 def grants_admin(scope: str) -> bool:
-    """True if holding `scope` would pass `has_scope("admin:*")`."""
+    """True if `scope` is admin:* or a wildcard that matches it (`*:*`)."""
     return scope == ADMIN_SCOPE or _scope_matches(scope, ADMIN_SCOPE)
 
 

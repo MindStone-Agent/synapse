@@ -252,7 +252,7 @@ GET   /v1/fleet/ws                # humans only: {"type": "fleet.session", "sess
   - Names and ids (`machine`, `tool_name`, `model`, `kind`, `task_id`, `agent_id`…) must be short tokens with no spaces, or they're dropped.
 - **State:** `working | idle | needs_you | ended` is stored. `stale` is computed at read time.
   - **Stale:** no event for 15 min. For `needs_you` it's 4 hours instead, because a wait at a prompt sends nothing; the card keeps `waiting_since`.
-  - **Racing hooks:** the reporter forks one process per hook, so posts race. Ingest runs one batch at a time: a process lock, plus a `FOR UPDATE` taken on all of a batch's rows up front in sorted order, so two Postgres workers can't deadlock.
+  - **Racing hooks:** the reporter forks one process per hook, so posts race. Ingest runs one batch at a time: a process lock, plus a `FOR UPDATE` taken on all of a batch's existing rows up front in sorted order. Production runs one worker. More than one Postgres worker would also need the new-row inserts and the live count serialised.
   - **Late events:** an event older than the one that set the current state can't change it. The status fields and `last_tool` carry the same guard.
   - **Ended sessions:** an ended session ignores everything except a `session.started` from a new process (startup, resume, clear or fork). `source=compact` comes from inside a running session, so it changes nothing.
   - **needs_you** clears only on the next `turn.*` or `tool` event. A permission prompt's card reads "waiting on you, or running a tool you approved": Phase 0 has no hook between the approval and the tool's end, and Phase 2 fixes that.

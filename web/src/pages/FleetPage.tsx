@@ -1,7 +1,6 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ago, shownState, useFleet, type FleetCard, type FleetState, type StaleRules } from '../lib/fleet'
-import { parseTimestamp } from '../lib/format'
 
 /**
  * Fleet (synapse#31, Phase 0): a read-only board of every reporting agent
@@ -139,7 +138,8 @@ function SessionCard({
       )}
       {state === 'stale' && c.stored_state === 'needs_you' && (
         <p className="font-mono text-xs" style={{ color: 'var(--muted)' }}>
-          no events for 4+ hours; was waiting on you since {ago(c.waiting_since, now)}
+          no events for {Math.round(rules.needsYouStaleAfterMs / 3_600_000)}+ hours; was waiting on
+          you since {ago(c.waiting_since, now)}
         </p>
       )}
 
@@ -187,13 +187,9 @@ function SessionCard({
 
 export function FleetPage() {
   const [includeEnded, setIncludeEnded] = useState(false)
-  const { board, live, now, rules } = useFleet(includeEnded)
+  const { board, waiting, live, now, rules } = useFleet(includeEnded)
   const sessions = board.data?.sessions ?? []
   const dms = board.data?.dm_slugs ?? {}
-
-  const waiting = sessions
-    .filter((c) => shownState(c, now, rules) === 'needs_you')
-    .sort((a, b) => parseTimestamp(a.waiting_since ?? '').getTime() - parseTimestamp(b.waiting_since ?? '').getTime())
 
   const groups = new Map<string, FleetCard[]>()
   for (const c of sessions) {

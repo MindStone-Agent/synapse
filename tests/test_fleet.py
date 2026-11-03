@@ -1045,7 +1045,8 @@ def test_cap_holds_against_ending_and_reviving(app_client, monkeypatch):
                  ).json()["accepted"] == 3
     _post(app_client, tok, [_ev("session.ended", s, ts=_iso(t0 + timedelta(seconds=1)))
                             for s in sids[:3]])
-    assert _post(app_client, tok, [_ev("turn.started", s) for s in sids[3:]]).json()["accepted"] == 3
+    later = _post(app_client, tok, [_ev("turn.started", s) for s in sids[3:]])
+    assert later.json()["accepted"] == 3
     # ...but reviving the ended ones has to fit under the cap too.
     body = _post(app_client, tok, [_ev("session.started", s, payload={"source": "resume"})
                                    for s in sids[:3]]).json()
@@ -1133,7 +1134,8 @@ def test_tombstones_are_capped_and_anon_count_floors_at_zero():
     last = fleet.MAX_TOMBSTONES + 9
     assert len(s.tombstones) == fleet.MAX_TOMBSTONES and s.tombstones[-1] == f"s:a{last}"
     for _ in range(3):
-        fleet.apply_event(s, fleet.clean_event({"type": "subagent.stopped", "session_id": "x"}, now))
+        stop = fleet.clean_event({"type": "subagent.stopped", "session_id": "x"}, now)
+        fleet.apply_event(s, stop)
     assert s.subagents_anon == 0 and s.subagents_open == 0
 
 
@@ -1183,3 +1185,35 @@ def test_ws_origin_from_base_url_and_dev_list(app_client, monkeypatch):
     assert origin_allowed("http://same:1", "same:1") and origin_allowed(None, "x")
     assert not origin_allowed("https://evil.synapse.example.org", "10.0.0.5:8000")
     assert not origin_allowed("null", "same:1")
+
+
+def test_at_cap_events_that_dont_revive_are_still_taken(app_client, monkeypatch):
+    """At the cap, a stale session can still end, and an ended one still takes
+    (and ignores) a status: only an event that would bring a row back counts."""
+    from api import fleet
+    from api.db import SessionFactory
+    from api.models import FleetSession
+
+    _clear_limit()
+    monkeypatch.setattr(fleet, "MAX_LIVE_SESSIONS_PER_ACCOUNT", 1)
+    tok = _agent("fl-atcap")
+    live, stale, ended = (f"s-ac-{uuid.uuid4().hex[:8]}" for _ in range(3))
+    t0 = _now() - timedelta(seconds=60)
+    _post(app_client, tok, [_ev("turn.started", stale, ts=_iso(t0)),
+                            _ev("session.ended", stale, ts=_iso(t0 + timedelta(seconds=1)))])
+    _post(app_client, tok, [_ev("turn.started", ended, ts=_iso(t0)),
+                            _ev("session.ended", ended, ts=_iso(t0 + timedelta(seconds=1)))])
+    with SessionFactory() as db:  # make `stale` a stale live row instead of ended
+        s = db.query(FleetSession).filter_by(session_id=stale).one()
+        s.state, s.last_event_at = "working", _now() - timedelta(minutes=20)
+        db.commit()
+    assert _post(app_client, tok, [_ev("turn.started", live)]).json()["accepted"] == 1
+    body = _post(app_client, tok, [_ev("session.ended", stale),
+                                   _ev("status", ended, payload={"context_pct": 5}),
+                                   _ev("turn.started", stale)]).json()
+    assert body["accepted"] == 3 and body["rejected"] == []
+    with SessionFactory() as db:
+        assert db.query(FleetSession).filter_by(session_id=stale).one().state == "ended"
+    # ...but bringing an ended one back still has to fit.
+    r = _post(app_client, tok, [_ev("session.started", ended, payload={"source": "resume"})]).json()
+    assert r["accepted"] == 0
