@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { ago, shownState, useFleet, type FleetCard, type FleetState } from '../lib/fleet'
+import { ago, shownState, useFleet, type FleetCard, type FleetState, type StaleRules } from '../lib/fleet'
 import { parseTimestamp } from '../lib/format'
 
 /**
@@ -62,6 +62,15 @@ function ContextBar({ pct }: { pct: number | null }) {
   )
 }
 
+/** What a needs_you card is waiting on. Phase 0 has no hook between a
+ * permission being granted and the tool finishing, so a permission prompt
+ * reads as either (Hearth's call on #31; Phase 2 knows the decision). */
+function needsLabel(c: FleetCard): string {
+  const tool = c.needs_tool ? ` · ${c.needs_tool}` : ''
+  if (c.needs_kind === 'permission_prompt') return `waiting on you, or running a tool you approved${tool}`
+  return `waiting on ${c.needs_kind?.replace(/_/g, ' ') ?? 'you'}${tool}`
+}
+
 function money(v: number | null): string {
   if (v == null) return '—'
   return v < 10 ? `$${v.toFixed(2)}` : `$${v.toFixed(0)}`
@@ -91,14 +100,14 @@ function SessionCard({
   c,
   now,
   dm,
-  staleAfterMs,
+  rules,
 }: {
   c: FleetCard
   now: number
   dm: string | undefined
-  staleAfterMs: number
+  rules: StaleRules
 }) {
-  const state = shownState(c, now, staleAfterMs)
+  const state = shownState(c, now, rules)
   const where = [c.machine, c.harness].filter(Boolean).join(' · ')
   return (
     <article
@@ -125,13 +134,12 @@ function SessionCard({
 
       {state === 'needs_you' && (
         <p className="font-mono text-xs" style={{ color: 'var(--accent-text)' }}>
-          waiting on {c.needs_kind?.replace(/_/g, ' ') ?? 'you'}
-          {c.needs_tool ? ` · ${c.needs_tool}` : ''} · since {ago(c.waiting_since, now)}
+          {needsLabel(c)} · since {ago(c.waiting_since, now)}
         </p>
       )}
       {state === 'stale' && c.stored_state === 'needs_you' && (
         <p className="font-mono text-xs" style={{ color: 'var(--muted)' }}>
-          no events for 15+ min; was waiting on you since {ago(c.waiting_since, now)}
+          no events for 4+ hours; was waiting on you since {ago(c.waiting_since, now)}
         </p>
       )}
 
@@ -179,12 +187,12 @@ function SessionCard({
 
 export function FleetPage() {
   const [includeEnded, setIncludeEnded] = useState(false)
-  const { board, live, now, staleAfterMs } = useFleet(includeEnded)
+  const { board, live, now, rules } = useFleet(includeEnded)
   const sessions = board.data?.sessions ?? []
   const dms = board.data?.dm_slugs ?? {}
 
   const waiting = sessions
-    .filter((c) => shownState(c, now, staleAfterMs) === 'needs_you')
+    .filter((c) => shownState(c, now, rules) === 'needs_you')
     .sort((a, b) => parseTimestamp(a.waiting_since ?? '').getTime() - parseTimestamp(b.waiting_since ?? '').getTime())
 
   const groups = new Map<string, FleetCard[]>()
@@ -244,8 +252,7 @@ export function FleetPage() {
                   <span style={{ color: 'var(--muted)' }}> · {c.cwd_name ?? c.machine ?? c.session_id.slice(0, 8)}</span>
                 </span>
                 <span className="font-mono text-xs" style={{ color: 'var(--accent-text)' }}>
-                  {c.needs_kind?.replace(/_/g, ' ') ?? 'waiting'}
-                  {c.needs_tool ? ` · ${c.needs_tool}` : ''} · {ago(c.waiting_since, now)}
+                  {needsLabel(c)} · {ago(c.waiting_since, now)}
                 </span>
                 <DmLink handle={c.handle} dm={dms[c.handle]} />
               </li>
@@ -283,7 +290,7 @@ export function FleetPage() {
             </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
               {cards.map((c) => (
-                <SessionCard key={c.id} c={c} now={now} dm={dms[c.handle]} staleAfterMs={staleAfterMs} />
+                <SessionCard key={c.id} c={c} now={now} dm={dms[c.handle]} rules={rules} />
               ))}
             </div>
           </div>

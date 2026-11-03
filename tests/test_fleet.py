@@ -157,7 +157,7 @@ def test_state_rules(app_client):
 
     def post(events):
         # This test posts more than 10 times a second; the limit has its own test.
-        fleet_routes.limiter._hits.clear()
+        fleet_routes.limiter._buckets.clear()
         r = _post(app_client, tok, events)
         assert r.status_code == 202 and not r.json()["rejected"], r.text
 
@@ -204,22 +204,37 @@ def test_state_rules(app_client):
     assert _card(human, sid)["state"] == "idle"
 
 
-def test_stale_after_15_minutes(app_client):
+def test_stale_after_15_minutes_but_a_prompt_waits_4_hours(app_client):
     from api.db import SessionFactory
     from api.models import FleetSession
 
+    _clear_limit()
     tok = _agent("fl-a3")
     _human("fl-h3")
     human = _login(app_client, "fl-h3")
-    sid = "s-" + uuid.uuid4().hex
-    _post(app_client, tok, [_ev("needs_input", sid, payload={"kind": "permission_prompt"})])
-    with SessionFactory() as db:
-        s = db.query(FleetSession).filter_by(session_id=sid).one()
-        s.last_event_at = _now() - timedelta(minutes=16)
-        db.commit()
-    c = _card(human, sid)
-    assert c["state"] == "stale" and c["stored_state"] == "needs_you"
-    assert sid not in [s["session_id"] for s in human.get("/v1/fleet/needs-you").json()["sessions"]]
+    work, wait = "s-" + uuid.uuid4().hex, "s-" + uuid.uuid4().hex
+    _post(app_client, tok, [_ev("turn.started", work),
+                            _ev("needs_input", wait, payload={"kind": "permission_prompt"})])
+
+    def age(sid, delta):
+        with SessionFactory() as db:
+            s = db.query(FleetSession).filter_by(session_id=sid).one()
+            s.last_event_at = _now() - delta
+            db.commit()
+
+    def waiting():
+        return [s["session_id"] for s in human.get("/v1/fleet/needs-you").json()["sessions"]]
+
+    age(work, timedelta(minutes=16))
+    age(wait, timedelta(minutes=16))
+    assert _card(human, work)["state"] == "stale"
+    # A wait at a prompt sends nothing; it stays in Needs you.
+    assert _card(human, wait)["state"] == "needs_you" and wait in waiting()
+    age(wait, timedelta(hours=4, minutes=1))
+    c = _card(human, wait)
+    assert c["state"] == "stale" and c["stored_state"] == "needs_you" and c["waiting_since"]
+    assert wait not in waiting()
+    assert _board(human)["needs_you_stale_after_s"] == 4 * 3600
 
 
 def test_ts_is_clamped_to_server_time(app_client):
@@ -257,17 +272,31 @@ def test_batch_limits(app_client):
     assert _post(app_client, tok, [_ev("turn.started", sid)] * 100).status_code == 202
 
 
-def test_rate_limit_per_token(app_client):
+def test_rate_limit_per_token(app_client, monkeypatch):
+    """Bucket per token: the burst passes, the next one is a 429 with Retry-After,
+    and another token has its own bucket. A small bucket keeps the test fast."""
+    from api import fleet
     from api.routes import fleet as fleet_routes
 
+    monkeypatch.setattr(fleet_routes, "limiter", fleet.RateLimiter(burst=5, refill=0.5))
     tok = _agent("fl-a7")
     other = _agent("fl-a7b")
     sid = "s-" + uuid.uuid4().hex
-    fleet_routes.limiter._hits.clear()
-    codes = [_post(app_client, tok, [_ev("turn.started", sid)]).status_code for _ in range(12)]
-    assert codes[:10] == [202] * 10 and 429 in codes[10:]
-    # Another token has its own budget.
+    rs = [_post(app_client, tok, [_ev("turn.started", sid)]) for _ in range(6)]
+    assert [r.status_code for r in rs] == [202] * 5 + [429]
+    assert int(rs[-1].headers["retry-after"]) == 2  # one token at 0.5/s
     assert _post(app_client, other, [_ev("turn.started", sid)]).status_code == 202
+
+
+def test_token_bucket_burst_100_refill_20():
+    from api.fleet import RateLimiter
+
+    b = RateLimiter()
+    assert all(b.check("k", 0.0) == 0 for _ in range(100))
+    assert b.check("k", 0.0) == pytest.approx(0.05)
+    assert b.check("k", 0.05) == 0  # one token back after 1/20 s
+    assert b.check("k", 0.05) > 0
+    assert sum(b.check("k", 10.0) == 0 for _ in range(150)) == 100  # refills only to the burst
 
 
 # --- Done item 4: who can call what -----------------------------------------
@@ -364,15 +393,23 @@ def test_cli_refuses_admin_scopes(app_client, scope, handle):
     assert _admin_rc("issue-token", "--account", handle, "--scopes", "channel:x:read")[0] == 0
 
 
-def test_validator_matches_the_request_path():
-    from api.auth.dependency import AuthContext
+def test_validator_matches_the_old_admin_matcher_and_admin_scopes_grant_nothing():
+    """grants_admin() is true exactly where the matcher used to let a scope pass
+    admin:* (admin:* and *:*), and an agent holding one now gets nothing from it."""
+    from api.auth.dependency import AuthContext, _scope_matches
     from api.auth.scopes import grants_admin
     from api.models import Account
 
     agent = Account(kind="agent", handle="x", display_name="x")
     for scope in ("admin:*", "*:*", "channel:*:read", "*:x", "admin:x", "dm:*:*", "*:*:*"):
+        old_rule = scope == "admin:*" or _scope_matches(scope, "admin:*")
+        assert grants_admin(scope) == old_rule, scope
         ctx = AuthContext(account=agent, scopes=[scope], via="bearer")
-        assert grants_admin(scope) == ctx.has_scope("admin:*"), scope
+        assert not ctx.has_scope("admin:*"), scope
+    ctx = AuthContext(account=agent, scopes=["admin:*", "*:*"], via="bearer")
+    assert not ctx.has_scope("channel:team-ops:read") and not ctx.has_scope("dm:a:post")
+    ctx = AuthContext(account=agent, scopes=["channel:*:read"], via="bearer")
+    assert ctx.has_scope("channel:team-ops:read") and not ctx.has_scope("channel:team-ops:post")
 
 
 def test_admin_api_refuses_admin_scopes(app_client, monkeypatch):
@@ -543,7 +580,7 @@ def test_ws_refuses_an_agent_even_with_a_session_cookie(app_client):
 def _clear_limit():
     from api.routes import fleet as fleet_routes
 
-    fleet_routes.limiter._hits.clear()
+    fleet_routes.limiter._buckets.clear()
 
 
 def test_concurrent_posts_do_not_lose_updates(app_client, monkeypatch):
@@ -714,10 +751,14 @@ def test_redaction_catches_secrets_and_spares_identifiers():
         return clean_event({"type": "task.created", "session_id": "s1",
                             "payload": {"task_id": "t", "subject": s}}, _now()).payload["subject"]
 
-    kept = "Fix api/routes/fleet_router_handler_thing and test_ws_refuses_an_agent_even"
-    assert subject(kept) == kept
+    for kept in ("Fix api/routes/fleet_router_handler_thing and test_ws_refuses_an_agent_even",
+                 "Make tests pass: fix the race", "mindstone-agent-console-v2-rewrite",
+                 "Port src/components/settings/v2/NotificationsPanel",
+                 "id 3f2b8c1e-9d4a-4b7e-8f6a-1c2d3e4f5a6b"):
+        assert subject(kept) == kept, kept
     for secret in ("pass: hunter2hunter2", "pwd=abc", "AbCdEf0123456789AbCdEf0123456789xyz",
-                   "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4f"):
+                   "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4f",
+                   "sk_live_abcdefgh1234", "postgres://user:pw@db.local/x"):
         assert "[redacted]" in subject(f"rotate {secret} now"), secret
     assert subject("bypass: on") == "bypass: on"
     assert len(subject("x " * 200)) <= 120
@@ -750,7 +791,7 @@ def test_bidi_and_zero_width_characters_are_stripped():
     assert ev.payload["subject"] == "okgnp.exe  done"
 
 
-def test_out_of_order_subagent_and_task_events(app_client):
+def test_out_of_order_subagents_and_self_healing_counts(app_client):
     _clear_limit()
     tok = _agent("fl-order")
     _human("fl-horder")
@@ -762,11 +803,14 @@ def test_out_of_order_subagent_and_task_events(app_client):
         _ev("subagent.stopped", sid, ts=at(2), agent_id="a1"),
         _ev("subagent.started", sid, ts=at(1), agent_id="a1"),
         _ev("subagent.started", sid, ts=at(3), agent_id="a2"),
-        _ev("task.completed", sid, ts=at(5), payload={"task_id": "t1"}),
-        _ev("task.created", sid, ts=at(4), payload={"task_id": "t1", "subject": "x"}),
+        _ev("task.completed", sid, ts=at(5), payload={"task_id": "t9"}),
     ])
     c = _card(human, sid)
+    # Completing a task we don't have open is a no-op (Hearth's call on #31).
     assert c["subagents_open"] == 1 and c["open_tasks"] == []
+    # A lost subagent.stopped heals at the end of the turn.
+    _post(app_client, tok, [_ev("turn.ended", sid, ts=at(6))])
+    assert _card(human, sid)["subagents_open"] == 0
 
 
 def test_ended_session_ignores_later_events(app_client):
@@ -913,15 +957,17 @@ def test_integrity_error_retry_reads_the_winning_row(app_client, monkeypatch):
         assert len(rows) == 1 and rows[0].state == "working"
 
 
-def test_rate_limit_is_per_token_not_per_account(app_client):
-    _clear_limit()
+def test_rate_limit_is_per_token_not_per_account(app_client, monkeypatch):
+    from api import fleet
+    from api.routes import fleet as fleet_routes
+
+    monkeypatch.setattr(fleet_routes, "limiter", fleet.RateLimiter(burst=3, refill=0.01))
     _admin("add-account", "--kind", "agent", "--handle", "fl-2tok")
     t1 = _admin("issue-token", "--account", "fl-2tok", "--scopes", "channel:none:read")["token"]
     t2 = _admin("issue-token", "--account", "fl-2tok", "--scopes", "channel:none:read")["token"]
     sid = "s-" + uuid.uuid4().hex
-    codes = [_post(app_client, t1, [_ev("turn.started", sid)]).status_code for _ in range(10)]
-    assert codes == [202] * 10
-    assert _post(app_client, t1, [_ev("turn.started", sid)]).status_code == 429
+    codes = [_post(app_client, t1, [_ev("turn.started", sid)]).status_code for _ in range(4)]
+    assert codes == [202, 202, 202, 429]
     assert _post(app_client, t2, [_ev("turn.started", sid)]).status_code == 202
 
 
@@ -971,3 +1017,169 @@ def test_agents_are_never_admins_even_with_a_planted_admin_token(app_client):
         assert me["is_admin"] is False
     finally:
         _admin("revoke-token", "--id", str(tid))
+
+
+# --- Round-2 review fixes ------------------------------------------------------
+
+
+@pytest.mark.parametrize("ts", ["0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00"])
+def test_ts_at_the_ends_of_the_date_range_is_rejected_per_event(app_client, ts):
+    _clear_limit()
+    tok = _agent(f"fl-edge-{uuid.uuid4().hex[:6]}")
+    sid = "s-" + uuid.uuid4().hex
+    r = _post(app_client, tok, [_ev("turn.started", sid), _ev("tool", sid, ts=ts)])
+    assert r.status_code == 202, r.text
+    assert r.json()["accepted"] == 1 and r.json()["rejected"][0]["index"] == 1
+
+
+def test_cap_holds_against_ending_and_reviving(app_client, monkeypatch):
+    from api import fleet
+
+    _clear_limit()
+    monkeypatch.setattr(fleet, "MAX_LIVE_SESSIONS_PER_ACCOUNT", 3)
+    tok = _agent("fl-revive")
+    sids = [f"s-rv-{uuid.uuid4().hex[:8]}" for _ in range(6)]
+    t0 = _now() - timedelta(seconds=60)
+    # Three live, then end them: ended sessions free their slots...
+    assert _post(app_client, tok, [_ev("turn.started", s, ts=_iso(t0)) for s in sids[:3]]
+                 ).json()["accepted"] == 3
+    _post(app_client, tok, [_ev("session.ended", s, ts=_iso(t0 + timedelta(seconds=1)))
+                            for s in sids[:3]])
+    assert _post(app_client, tok, [_ev("turn.started", s) for s in sids[3:]]).json()["accepted"] == 3
+    # ...but reviving the ended ones has to fit under the cap too.
+    body = _post(app_client, tok, [_ev("session.started", s, payload={"source": "resume"})
+                                   for s in sids[:3]]).json()
+    assert body["accepted"] == 0 and len(body["rejected"]) == 3
+
+
+def test_stale_sessions_free_their_slot(app_client, monkeypatch):
+    from api import fleet
+    from api.db import SessionFactory
+    from api.models import FleetSession
+
+    _clear_limit()
+    monkeypatch.setattr(fleet, "MAX_LIVE_SESSIONS_PER_ACCOUNT", 2)
+    tok = _agent("fl-crash")
+    a, b, c = (f"s-cr-{uuid.uuid4().hex[:8]}" for _ in range(3))
+    _post(app_client, tok, [_ev("turn.started", a), _ev("turn.started", b)])
+    assert _post(app_client, tok, [_ev("turn.started", c)]).json()["accepted"] == 0
+    with SessionFactory() as db:  # a crashed: no session.ended, just silence
+        db.query(FleetSession).filter_by(session_id=a).one().last_event_at = (
+            _now() - timedelta(minutes=16))
+        db.commit()
+    assert _post(app_client, tok, [_ev("turn.started", c)]).json()["accepted"] == 1
+
+
+def test_board_and_needs_you_cap_cards_per_agent(app_client, monkeypatch):
+    from api import fleet
+
+    _clear_limit()
+    monkeypatch.setattr(fleet, "CARDS_PER_ACCOUNT", 2)
+    tok = _agent("fl-flood")
+    other = _agent("fl-quiet")
+    _human("fl-hflood")
+    human = _login(app_client, "fl-hflood")
+    _post(app_client, tok, [_ev("needs_input", f"s-fl-{i}-{uuid.uuid4().hex[:6]}",
+                                payload={"kind": "permission_prompt"}) for i in range(5)])
+    _post(app_client, other, [_ev("needs_input", "s-q-" + uuid.uuid4().hex,
+                                  payload={"kind": "permission_prompt"})])
+    handles = [s["handle"] for s in _board(human)["sessions"]]
+    assert handles.count("fl-flood") == 2 and "fl-quiet" in handles
+    ny = [s["handle"] for s in human.get("/v1/fleet/needs-you").json()["sessions"]]
+    assert ny.count("fl-flood") == 2 and "fl-quiet" in ny
+
+
+def test_board_and_needs_you_overall_limits(app_client, monkeypatch):
+    from api import fleet
+
+    _clear_limit()
+    monkeypatch.setattr(fleet, "BOARD_LIMIT", 2)
+    monkeypatch.setattr(fleet, "NEEDS_YOU_LIMIT", 1)
+    _human("fl-hlim")
+    human = _login(app_client, "fl-hlim")
+    for h in ("fl-lim1", "fl-lim2", "fl-lim3"):
+        _post(app_client, _agent(h), [_ev("needs_input", "s-" + uuid.uuid4().hex,
+                                          payload={"kind": "permission_prompt"})])
+    assert len(_board(human)["sessions"]) == 2
+    assert len(human.get("/v1/fleet/needs-you").json()["sessions"]) == 1
+
+
+def test_a_reused_agent_id_counts_after_its_tombstone(app_client):
+    _clear_limit()
+    tok = _agent("fl-reuse")
+    _human("fl-hreuse")
+    human = _login(app_client, "fl-hreuse")
+    sid = "s-" + uuid.uuid4().hex
+    t0 = _now() - timedelta(seconds=30)
+    at = lambda s: _iso(t0 + timedelta(seconds=s))  # noqa: E731
+    _post(app_client, tok, [_ev("subagent.stopped", sid, ts=at(2), agent_id="a1"),
+                            _ev("subagent.started", sid, ts=at(1), agent_id="a1")])
+    assert _card(human, sid)["subagents_open"] == 0
+    _post(app_client, tok, [_ev("subagent.started", sid, ts=at(3), agent_id="a1")])
+    assert _card(human, sid)["subagents_open"] == 1
+
+
+def test_tombstones_are_capped_and_anon_count_floors_at_zero():
+    from api import fleet
+    from api.models import FleetSession
+
+    now = _now()
+    s = FleetSession(account_id=None, session_id="x", state="working", state_at=now,
+                     started_at=now, last_event_at=now, subagents_open=0, subagents_anon=0,
+                     open_subagents=[], open_tasks=[], tombstones=[])
+    for i in range(fleet.MAX_TOMBSTONES + 10):
+        fleet.apply_event(s, fleet.clean_event(
+            {"type": "subagent.stopped", "session_id": "x", "agent_id": f"a{i}"}, now))
+    last = fleet.MAX_TOMBSTONES + 9
+    assert len(s.tombstones) == fleet.MAX_TOMBSTONES and s.tombstones[-1] == f"s:a{last}"
+    for _ in range(3):
+        fleet.apply_event(s, fleet.clean_event({"type": "subagent.stopped", "session_id": "x"}, now))
+    assert s.subagents_anon == 0 and s.subagents_open == 0
+
+
+def test_equal_timestamps_apply_in_arrival_order(app_client):
+    _clear_limit()
+    tok = _agent("fl-eq")
+    _human("fl-heq")
+    human = _login(app_client, "fl-heq")
+    sid = "s-" + uuid.uuid4().hex
+    ts = _iso(_now() - timedelta(seconds=5))
+    _post(app_client, tok, [_ev("turn.started", sid, ts=ts), _ev("turn.ended", sid, ts=ts),
+                            _ev("status", sid, ts=ts, payload={"context_pct": 1}),
+                            _ev("status", sid, ts=ts, payload={"context_pct": 2})])
+    c = _card(human, sid)
+    assert c["state"] == "idle" and c["context_pct"] == 2
+
+
+def test_started_at_resets_on_a_new_process_and_a_late_start_keeps_the_model(app_client):
+    _clear_limit()
+    tok = _agent("fl-start")
+    _human("fl-hstart")
+    human = _login(app_client, "fl-hstart")
+    sid = "s-" + uuid.uuid4().hex
+    t0 = _now() - timedelta(seconds=60)
+    _post(app_client, tok, [_ev("session.started", sid, ts=_iso(t0),
+                                payload={"source": "startup", "model": "m-old"})])
+    first = _card(human, sid)["started_at"]
+    _post(app_client, tok, [_ev("status", sid, ts=_iso(t0 + timedelta(seconds=20)),
+                                payload={"model": "m-new"}),
+                            _ev("session.started", sid, ts=_iso(t0 + timedelta(seconds=10)),
+                                payload={"source": "startup", "model": "m-old"})])
+    assert _card(human, sid)["model"] == "m-new"
+    _post(app_client, tok, [_ev("session.started", sid, ts=_iso(t0 + timedelta(seconds=30)),
+                                payload={"source": "resume"})])
+    assert _card(human, sid)["started_at"] > first
+
+
+def test_ws_origin_from_base_url_and_dev_list(app_client, monkeypatch):
+    from api.config import get_settings
+    from api.routes.fleet import origin_allowed
+
+    s = get_settings()
+    monkeypatch.setattr(s, "base_url", "https://synapse.example.org/")
+    monkeypatch.setattr(s, "fleet_ws_origins", "http://127.0.0.1:5173, http://localhost:5173")
+    assert origin_allowed("https://synapse.example.org", "10.0.0.5:8000")
+    assert origin_allowed("http://127.0.0.1:5173", "localhost:8080")
+    assert origin_allowed("http://same:1", "same:1") and origin_allowed(None, "x")
+    assert not origin_allowed("https://evil.synapse.example.org", "10.0.0.5:8000")
+    assert not origin_allowed("null", "same:1")

@@ -47,10 +47,13 @@ class AuthContext:
             # Humans default to full access (channel-level RBAC enforced separately).
             return True
         # Wildcard support: "channel:*:read" satisfies "channel:team-ops:read".
+        # A scope that grants admin:* is never honoured for an agent
+        # (synapse#31): no agent token may carry one, and one that reached the
+        # table anyway (direct SQL, a restored backup) grants nothing.
         for granted in self.scopes:
-            if granted == scope or granted == "admin:*":
-                return True
-            if _scope_matches(granted, scope):
+            if granted == "admin:*" or _scope_matches(granted, "admin:*"):
+                continue
+            if granted == scope or _scope_matches(granted, scope):
                 return True
         return False
 

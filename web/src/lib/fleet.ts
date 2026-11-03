@@ -2,7 +2,7 @@
  * agent session. REST for the initial load and a safety-net poll; the
  * humans-only /v1/fleet/ws socket pushes card updates in between. */
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query'
 import { api } from './api'
 import { parseTimestamp } from './format'
@@ -45,10 +45,22 @@ export interface FleetBoard {
   dm_slugs: Record<string, string>
   now: string
   stale_after_s: number
+  needs_you_stale_after_s: number
 }
 
 const POLL_MS = 30_000
 const STALE_AFTER_MS = 15 * 60 * 1000
+// A wait at a prompt sends nothing, so needs_you has a longer fuse (#31).
+const NEEDS_YOU_STALE_AFTER_MS = 4 * 60 * 60 * 1000
+
+export interface StaleRules {
+  staleAfterMs: number
+  needsYouStaleAfterMs: number
+}
+const DEFAULT_RULES: StaleRules = {
+  staleAfterMs: STALE_AFTER_MS,
+  needsYouStaleAfterMs: NEEDS_YOU_STALE_AFTER_MS,
+}
 
 function ms(iso: string | null): number {
   return iso ? parseTimestamp(iso).getTime() : 0
@@ -57,24 +69,33 @@ function ms(iso: string | null): number {
 /** The state to show now: a card goes stale client-side too, so the board
  * doesn't wait for the next poll to notice a silent session. `now` is server
  * time (see useFleet), so a viewer's wrong clock doesn't move the line. */
-export function shownState(c: FleetCard, now: number, staleAfterMs = STALE_AFTER_MS): FleetState {
+export function shownState(c: FleetCard, now: number, rules: StaleRules = DEFAULT_RULES): FleetState {
   if (c.stored_state === 'ended') return 'ended'
-  return now - ms(c.last_event_at) > staleAfterMs ? 'stale' : c.stored_state
+  const fuse = c.stored_state === 'needs_you' ? rules.needsYouStaleAfterMs : rules.staleAfterMs
+  return now - ms(c.last_event_at) > fuse ? 'stale' : c.stored_state
 }
 
 const newestFirst = (a: FleetCard, b: FleetCard) => ms(b.last_event_at) - ms(a.last_event_at)
 
-/** Keep whichever copy of a card is newer. A poll that left before a socket
- * update and lands after it would otherwise roll the card back for 30 s. */
-function mergeNewer(fresh: FleetCard[], cached: FleetCard[] | undefined): FleetCard[] {
-  if (!cached) return fresh
-  const byId = new Map(cached.map((c) => [c.id, c]))
-  return fresh
-    .map((c) => {
-      const mine = byId.get(c.id)
-      return mine && ms(mine.last_event_at) > ms(c.last_event_at) ? mine : c
-    })
-    .sort(newestFirst)
+/** A socket update, remembered with when it arrived (this browser's clock). */
+interface Seen {
+  card: FleetCard
+  removed: boolean
+  at: number
+}
+
+/** A poll that left before a socket update and lands after it must not undo
+ * it: replay every socket update that arrived after the poll was sent, on top
+ * of the poll's answer. That covers a card it changed, one it added, and one
+ * it took off the board. */
+function replaySince(fresh: FleetCard[], seen: Map<string, Seen>, sentAt: number): FleetCard[] {
+  const byId = new Map(fresh.map((c) => [c.id, c]))
+  for (const [id, s] of seen) {
+    if (s.at < sentAt) continue
+    if (s.removed) byId.delete(id)
+    else byId.set(id, s.card)
+  }
+  return [...byId.values()].sort(newestFirst)
 }
 
 interface FleetSessionEvent {
@@ -88,21 +109,24 @@ export function useFleet(includeEnded: boolean): {
   board: UseQueryResult<FleetBoard>
   live: StreamStatus
   now: number
-  staleAfterMs: number
+  rules: StaleRules
 } {
   const qc = useQueryClient()
   const key = ['fleet', includeEnded ? 'with-ended' : 'live'] as const
   const [skew, setSkew] = useState(0) // server clock minus this browser's clock
+  const seen = useRef(new Map<string, Seen>())
   const board = useQuery({
     queryKey: key,
     queryFn: async ({ signal }) => {
+      const sentAt = Date.now()
       const fresh = await api<FleetBoard>(
         `/v1/fleet/sessions${includeEnded ? '?include=ended' : ''}`,
         { signal },
       )
       setSkew(ms(fresh.now) - Date.now())
-      const cached = qc.getQueryData<FleetBoard>(key)
-      return { ...fresh, sessions: mergeNewer(fresh.sessions, cached?.sessions) }
+      // Forget socket updates the next poll can't race with.
+      for (const [id, s] of seen.current) if (s.at < sentAt - 60_000) seen.current.delete(id)
+      return { ...fresh, sessions: replaySince(fresh.sessions, seen.current, sentAt) }
     },
     refetchInterval: POLL_MS,
     refetchOnWindowFocus: true,
@@ -113,14 +137,12 @@ export function useFleet(includeEnded: boolean): {
     (ev: FleetStreamEvent) => {
       if (ev.type !== 'fleet.session') return
       const incoming = ev.session
+      const removed = incoming.stored_state === 'ended' && !includeEnded
+      seen.current.set(incoming.id, { card: incoming, removed, at: Date.now() })
       qc.setQueryData<FleetBoard>(key, (prev) => {
         if (!prev) return prev
         const rest = prev.sessions.filter((s) => s.id !== incoming.id)
-        if (incoming.stored_state === 'ended' && !includeEnded) {
-          return { ...prev, sessions: rest }
-        }
-        const current = prev.sessions.find((s) => s.id === incoming.id)
-        if (current && ms(current.last_event_at) > ms(incoming.last_event_at)) return prev
+        if (removed) return { ...prev, sessions: rest }
         return { ...prev, sessions: [incoming, ...rest].sort(newestFirst) }
       })
     },
@@ -137,7 +159,12 @@ export function useFleet(includeEnded: boolean): {
     return () => clearInterval(t)
   }, [])
 
-  return { board, live, now: tick + skew, staleAfterMs: (board.data?.stale_after_s ?? 900) * 1000 }
+  const rules: StaleRules = {
+    staleAfterMs: (board.data?.stale_after_s ?? STALE_AFTER_MS / 1000) * 1000,
+    needsYouStaleAfterMs:
+      (board.data?.needs_you_stale_after_s ?? NEEDS_YOU_STALE_AFTER_MS / 1000) * 1000,
+  }
+  return { board, live, now: tick + skew, rules }
 }
 
 export function ago(iso: string | null, now: number): string {

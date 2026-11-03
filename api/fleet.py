@@ -18,7 +18,6 @@ import re
 import threading
 import unicodedata
 import uuid
-from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -34,9 +33,14 @@ from api.models import Account, Channel, ChannelMembership, FleetEvent, FleetSes
 
 MAX_EVENTS_PER_REQUEST = 100
 MAX_BODY_BYTES = 64 * 1024
-RATE_LIMIT_PER_SECOND = 10
+RATE_BURST = 100  # per-token bucket: a burst of parallel subagents fits
+RATE_REFILL_PER_SECOND = 20
 TS_CLAMP = timedelta(minutes=5)
 STALE_AFTER = timedelta(minutes=15)
+# A session waiting at a prompt sends nothing while it waits, so needs_you
+# gets longer before it counts as stale (Hearth's call on #31): it stays in
+# Needs you, and only a wait this long with no event moves it to stale.
+NEEDS_YOU_STALE_AFTER = timedelta(hours=4)
 ENDED_VISIBLE_FOR = timedelta(hours=24)
 BOARD_WINDOW = timedelta(hours=24)  # non-ended sessions silent longer than this leave the board
 EVENT_RETENTION = timedelta(days=7)  # raw events, and session rows silent this long
@@ -45,6 +49,7 @@ MAX_LIVE_SESSIONS_PER_ACCOUNT = 50  # a reporter minting a new id per hook can't
 MAX_TOMBSTONES = 64
 BOARD_LIMIT = 500
 NEEDS_YOU_LIMIT = 200
+CARDS_PER_ACCOUNT = 50  # no one agent can fill the board or Needs you
 
 # Hub key for the fleet stream. Channel ids are random uuid4s, so a fixed
 # uuid5 can't collide with one.
@@ -132,16 +137,19 @@ def _integer(lo: int, hi: int) -> Callable[[Any], int | None]:
 
 
 # Defence in depth for the two free-text fields: the reporter redacts first,
-# this catches the obvious shapes it might miss. The generic rule needs a long
-# run with both a letter and a digit and no underscore, so ordinary
-# identifiers (test_names_like_this, file/paths) survive.
+# this catches the obvious shapes it might miss. The generic rule needs a
+# 32-character run of letters and digits (base64 or hex, no - / _), with both,
+# so kebab-case names, paths, UUIDs and test_names_like_this survive. "pass:"
+# needs an 8-character value, so "make tests pass: fix" survives too.
 _SECRETISH = re.compile(
     r"(?i)(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
     r"|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"|sk_(?:live|test)_[A-Za-z0-9]{8,}|[a-z][a-z0-9+.-]*://[^\s:/@]+:[^\s@]+@"
     r"|bearer\s+\S{16,}"
-    r"|\b(?:password|passwd|pwd|pass|secret|token|api[_-]?key)\s*[:=]\s*\S+"
-    r"|(?=[A-Za-z0-9+/=-]*[0-9])(?=[A-Za-z0-9+/=-]*[A-Za-z])[A-Za-z0-9+/=-]{32,})"
+    r"|\b(?:password|passwd|pwd|secret|token|api[_-]?key)\s*=\s*\S+"
+    r"|\b(?:password|passwd|pwd|pass|secret|token|api[_-]?key)\s*:\s*\S{8,}"
+    r"|(?=[A-Za-z0-9+=]*[0-9])(?=[A-Za-z0-9+=]*[A-Za-z])[A-Za-z0-9+=]{32,})"
 )
 
 
@@ -231,9 +239,10 @@ def _parse_ts(v: Any, now: datetime) -> datetime | None:
         return None
     try:
         dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
-    except ValueError:
+        # astimezone overflows at the ends of the date range (year 1 at +14:00).
+        dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
-    dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
     return min(now + TS_CLAMP, max(now - TS_CLAMP, dt))
 
 
@@ -300,7 +309,11 @@ def _subagent(s: FleetSession, ev: CleanEvent, started: bool) -> None:
         key = f"s:{ev.agent_id}"
         ids = list(s.open_subagents or [])
         if started:
-            if key not in (s.tombstones or []) and ev.agent_id not in ids:
+            if key in (s.tombstones or []):
+                # The late start of a stop we already saw: skip it, and spend
+                # the tombstone so a later reuse of the id (a resume) counts.
+                s.tombstones = [x for x in s.tombstones if x != key]
+            elif ev.agent_id not in ids:
                 ids.append(ev.agent_id)
         elif ev.agent_id in ids:
             ids.remove(ev.agent_id)
@@ -328,7 +341,8 @@ def apply_event(s: FleetSession, ev: CleanEvent) -> None:
 
     if t == "session.started":
         s.cwd_name = p.get("cwd_name", s.cwd_name)
-        s.model = p.get("model", s.model)
+        if "model" in p and _newer(ev.ts, s.status_at):
+            s.model = p["model"]  # a late start can't undo a newer /model
         # source=compact fires inside a running session (after a compaction):
         # same process, same turn, so the state and counters carry on.
         if p.get("source") != "compact" and _set_state(s, "idle", ev.ts):
@@ -344,7 +358,10 @@ def apply_event(s: FleetSession, ev: CleanEvent) -> None:
     elif t == "turn.started":
         _set_state(s, "working", ev.ts)
     elif t == "turn.ended":
-        _set_state(s, "idle", ev.ts)
+        if _set_state(s, "idle", ev.ts) and s.subagents_open:
+            # Self-healing (Hearth's call on #31): a subagent.stopped lost to a
+            # 429 or a crash leaves a count that a turn's end clears.
+            s.open_subagents, s.subagents_anon, s.subagents_open = [], 0, 0
     elif t == "tool":
         if "tool_name" in p and _newer(ev.ts, s.tool_at):
             s.last_tool, s.tool_at = p["tool_name"], ev.ts
@@ -356,17 +373,15 @@ def apply_event(s: FleetSession, ev: CleanEvent) -> None:
             _set_state(s, "working", ev.ts)
     elif t == "task.created":
         tid = p.get("task_id")
-        if tid and f"t:{tid}" not in (s.tombstones or []):
+        if tid:
             tasks = [x for x in (s.open_tasks or []) if x.get("task_id") != tid]
             tasks.append({"task_id": tid, "subject": p.get("subject")})
             s.open_tasks = tasks[-MAX_OPEN_TASKS:]
     elif t == "task.completed":
+        # Completing an id we don't have open is a no-op (Hearth's call on #31).
         tid = p.get("task_id")
         if tid:
-            before = len(s.open_tasks or [])
             s.open_tasks = [x for x in (s.open_tasks or []) if x.get("task_id") != tid]
-            if len(s.open_tasks) == before:
-                _tomb(s, f"t:{tid}")  # completed before we saw it created
     elif t == "needs_input":
         if _set_state(s, "needs_you", ev.ts):
             s.needs_kind = p.get("kind")
@@ -380,16 +395,30 @@ def apply_event(s: FleetSession, ev: CleanEvent) -> None:
     # "compact" only refreshes last_event_at.
 
 
+def _live_clause(now: datetime):  # type: ignore[no-untyped-def]
+    """A session holds a slot while it's not ended and not stale. Crashed or
+    killed sessions free theirs once they go stale."""
+    return and_(
+        FleetSession.state != "ended",
+        or_(
+            and_(FleetSession.state == "needs_you",
+                 FleetSession.last_event_at >= now - NEEDS_YOU_STALE_AFTER),
+            and_(FleetSession.state != "needs_you",
+                 FleetSession.last_event_at >= now - STALE_AFTER),
+        ),
+    )
+
+
+def _is_live(s: FleetSession, now: datetime) -> bool:
+    return s.state != "ended" and now - aware(s.last_event_at) <= stale_after(s.state)
+
+
 def _live_count(db: Session, account_id: uuid.UUID, now: datetime) -> int:
     return int(
         db.execute(
             select(func.count())
             .select_from(FleetSession)
-            .where(
-                FleetSession.account_id == account_id,
-                FleetSession.state != "ended",
-                FleetSession.last_event_at >= now - BOARD_WINDOW,
-            )
+            .where(FleetSession.account_id == account_id, _live_clause(now))
         ).scalar_one()
     )
 
@@ -416,28 +445,49 @@ def ingest(
     return [], []
 
 
+TOO_MANY = "too many live sessions for this agent"
+
+
 def _ingest_once(db, account_id, events, now):  # type: ignore[no-untyped-def]
-    touched: dict[str, FleetSession] = {}
     rejected: list[dict[str, Any]] = []
-    live = None
+    # Lock every row this batch touches up front, in one sorted query, so two
+    # batches can't take the same rows in opposite orders (a Postgres deadlock
+    # once there's more than one worker).
+    sids = sorted({ev.session_id for _, ev in events})
+    rows: dict[str, FleetSession] = {
+        s.session_id: s
+        for s in db.execute(
+            select(FleetSession)
+            .where(FleetSession.account_id == account_id, FleetSession.session_id.in_(sids))
+            .order_by(FleetSession.session_id)
+            .with_for_update()
+        ).scalars()
+    }
+    touched: dict[str, FleetSession] = {}
+    live = _live_count(db, account_id, now)
+    cap = MAX_LIVE_SESSIONS_PER_ACCOUNT
     for index, ev in events:
-        s = touched.get(ev.session_id)
-        if s is None:
-            s = db.execute(
-                select(FleetSession)
-                .where(
-                    FleetSession.account_id == account_id,
-                    FleetSession.session_id == ev.session_id,
-                )
-                .with_for_update()
-            ).scalar_one_or_none()
-        if s is None:
-            if live is None:
-                live = _live_count(db, account_id, now)
-            if live >= MAX_LIVE_SESSIONS_PER_ACCOUNT:
-                rejected.append({"index": index, "reason": "too many live sessions for this agent"})
+        s = rows.get(ev.session_id)
+        if s is not None:
+            if not _is_live(s, now):
+                # Ended or stale: anything that would bring it back has to fit
+                # under the cap, the same as a new session.
+                if live >= cap:
+                    rejected.append({"index": index, "reason": TOO_MANY})
+                    continue
+                touched[ev.session_id] = s
+                apply_event(s, ev)
+                if _is_live(s, now):
+                    live += 1
+            else:
+                touched[ev.session_id] = s
+                apply_event(s, ev)
+                if not _is_live(s, now):
+                    live -= 1
+        else:
+            if live >= cap:
+                rejected.append({"index": index, "reason": TOO_MANY})
                 continue
-            live += 1
             s = FleetSession(
                 account_id=account_id,
                 session_id=ev.session_id,
@@ -453,8 +503,9 @@ def _ingest_once(db, account_id, events, now):  # type: ignore[no-untyped-def]
             )
             db.add(s)
             db.flush()  # surface a duplicate now, inside the retry
-        touched[ev.session_id] = s
-        apply_event(s, ev)
+            rows[ev.session_id] = touched[ev.session_id] = s
+            apply_event(s, ev)
+            live += 1 if _is_live(s, now) else 0
         db.add(
             FleetEvent(
                 account_id=account_id,
@@ -494,8 +545,12 @@ def prune(db: Session, now: datetime | None = None) -> tuple[int, int]:
 # --- Read side (contract section 4) -----------------------------------------
 
 
+def stale_after(state: str) -> timedelta:
+    return NEEDS_YOU_STALE_AFTER if state == "needs_you" else STALE_AFTER
+
+
 def display_state(s: FleetSession, now: datetime) -> str:
-    if s.state != "ended" and now - aware(s.last_event_at) > STALE_AFTER:
+    if s.state != "ended" and now - aware(s.last_event_at) > stale_after(s.state):
         return "stale"
     return s.state
 
@@ -542,31 +597,45 @@ def board(db: Session, now: datetime, include_ended: bool) -> list[dict[str, Any
     ended = and_(
         FleetSession.state == "ended", FleetSession.last_event_at >= now - ENDED_VISIBLE_FOR
     )
+    return _capped_cards(
+        db, now, or_(live, ended) if include_ended else live,
+        FleetSession.last_event_at.desc(), BOARD_LIMIT,
+    )
+
+
+def _capped_cards(db, now, where, order, limit):  # type: ignore[no-untyped-def]
+    """At most CARDS_PER_ACCOUNT rows per agent (a window rank), then `limit` overall."""
+    ranked = (
+        select(
+            FleetSession.id.label("sid"),
+            func.row_number()
+            .over(partition_by=FleetSession.account_id, order_by=order)
+            .label("rank"),
+        )
+        .join(Account, Account.id == FleetSession.account_id)
+        .where(Account.archived_at.is_(None), where)
+        .subquery()
+    )
     rows = db.execute(
         select(FleetSession, Account)
         .join(Account, Account.id == FleetSession.account_id)
-        .where(Account.archived_at.is_(None), or_(live, ended) if include_ended else live)
-        .order_by(FleetSession.last_event_at.desc())
-        .limit(BOARD_LIMIT)
+        .join(ranked, ranked.c.sid == FleetSession.id)
+        .where(ranked.c.rank <= CARDS_PER_ACCOUNT)
+        .order_by(order)
+        .limit(limit)
     ).all()
     return [card(s, acc, now) for s, acc in rows]
 
 
 def needs_you(db: Session, now: datetime) -> list[dict[str, Any]]:
-    """Waiting on a human, oldest wait first. Stale sessions are excluded (contract
-    section 3: no event for 15 min is stale)."""
-    rows = db.execute(
-        select(FleetSession, Account)
-        .join(Account, Account.id == FleetSession.account_id)
-        .where(
-            Account.archived_at.is_(None),
-            FleetSession.state == "needs_you",
-            FleetSession.last_event_at >= now - STALE_AFTER,
-        )
-        .order_by(FleetSession.state_at.asc())
-        .limit(NEEDS_YOU_LIMIT)
-    ).all()
-    return [card(s, acc, now) for s, acc in rows if display_state(s, now) == "needs_you"]
+    """Waiting on a human, oldest wait first. A wait with no event for 4 hours
+    counts as stale and leaves the list (NEEDS_YOU_STALE_AFTER)."""
+    where = and_(
+        FleetSession.state == "needs_you",
+        FleetSession.last_event_at >= now - NEEDS_YOU_STALE_AFTER,
+    )
+    cards = _capped_cards(db, now, where, FleetSession.state_at.asc(), NEEDS_YOU_LIMIT)
+    return [c for c in cards if c["state"] == "needs_you"]
 
 
 def cards_for(db: Session, ids: list[uuid.UUID], now: datetime) -> list[dict[str, Any]]:
@@ -606,21 +675,29 @@ def dm_slugs(db: Session, viewer_id: uuid.UUID) -> dict[str, str]:
 
 
 class RateLimiter:
-    """Sliding one-second window per token. In-process, like the hub; it runs
-    on the event loop only, so it needs no lock."""
+    """Token bucket per token (Hearth's call on #31): a burst of 100 requests,
+    refilled at 20 a second. In-process, like the hub; it runs on the event
+    loop only, so it needs no lock.
 
-    def __init__(self, per_second: int = RATE_LIMIT_PER_SECOND) -> None:
-        self.per_second = per_second
-        self._hits: dict[object, deque[float]] = {}
+    `check` returns 0 when the request may go ahead, or the seconds until a
+    token is free (for Retry-After)."""
 
-    def allow(self, key: object, t: float) -> bool:
-        q = self._hits.setdefault(key, deque())
-        while q and t - q[0] >= 1.0:
-            q.popleft()
-        if len(q) >= self.per_second:
-            return False
-        q.append(t)
-        if len(self._hits) > 10_000:
-            for k in [k for k, v in self._hits.items() if not v or t - v[-1] >= 1.0]:
-                del self._hits[k]
-        return True
+    def __init__(self, burst: int = RATE_BURST, refill: float = RATE_REFILL_PER_SECOND) -> None:
+        self.burst = burst
+        self.refill = refill
+        self._buckets: dict[object, tuple[float, float]] = {}  # key -> (tokens, at)
+
+    def check(self, key: object, t: float) -> float:
+        tokens, at = self._buckets.get(key, (float(self.burst), t))
+        tokens = min(float(self.burst), tokens + (t - at) * self.refill)
+        if tokens < 1.0:
+            self._buckets[key] = (tokens, t)
+            return (1.0 - tokens) / self.refill
+        self._buckets[key] = (tokens - 1.0, t)
+        if len(self._buckets) > 10_000:
+            # A full bucket is the same as no entry; drop those.
+            full = [k for k, (n, a) in self._buckets.items()
+                    if n + (t - a) * self.refill >= self.burst]
+            for k in full:
+                del self._buckets[k]
+        return 0.0

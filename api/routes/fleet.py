@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from urllib.parse import urlsplit
 
@@ -80,11 +81,12 @@ def _ingest_and_cards(account_id, events, now):  # type: ignore[no-untyped-def]
 
 @router.post("/events", status_code=202)
 async def post_events(request: Request, ctx: AuthContext = Depends(require_agent)) -> JSONResponse:
-    if not limiter.allow(ctx.token_id, time.monotonic()):
+    wait = limiter.check(ctx.token_id, time.monotonic())
+    if wait:
         return JSONResponse(
-            {"detail": "Rate limit: 10 requests per second per token"},
+            {"detail": "Rate limit: burst 100, then 20 requests a second per token"},
             status_code=429,
-            headers={"Retry-After": "1"},
+            headers={"Retry-After": str(max(1, math.ceil(wait)))},
         )
     raw = await _read_capped(request)
     try:
@@ -129,6 +131,7 @@ def list_sessions(
         "dm_slugs": fleet.dm_slugs(db, ctx.account.id),
         "now": fleet.iso(now),
         "stale_after_s": int(fleet.STALE_AFTER.total_seconds()),
+        "needs_you_stale_after_s": int(fleet.NEEDS_YOU_STALE_AFTER.total_seconds()),
     }
 
 
