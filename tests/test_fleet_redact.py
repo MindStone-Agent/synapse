@@ -329,3 +329,12 @@ def test_a_repeat_without_padding_or_its_cookie_name_is_redacted():
     out = redact_preview('kind: Secret\ndata:\n  k: c2VjcmV0dmFsdWU=\nlater c2VjcmV0dmFsdWU here\n'
                          "Cookie: sid=AbC123xyz987; theme=dark\nthen AbC123xyz987 again")
     assert "c2VjcmV0dmFsdWU" not in out and "AbC123xyz987" not in out
+
+
+def test_a_later_data_object_in_the_other_quoting_is_still_redacted():
+    """Final pass: the pair-scan fallback redacted the rest of the line in one
+    quoting style, so a later "data" object in the other style was skipped."""
+    for v in ('3', 'null'):
+        text = ('{"out": "{\\"data\\": {\\"count\\": ' + v + '}}", "kind": "Secret", '
+                '"data": {"pw": "c2VjcmV0MTIz"}}')
+        assert "c2VjcmV0MTIz" not in redact_preview(text), v

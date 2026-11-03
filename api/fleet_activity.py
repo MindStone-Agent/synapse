@@ -168,10 +168,13 @@ def _close_unfinished(db: Session, account_id: uuid.UUID, session_id: str,
         # running (one whose stop was lost, or an id with no subagent row):
         # those would otherwise stay open for ever (round 6). Runs before
         # the turn's end marks the running ones stopped.
+        # running, or marked stopped by an earlier turn's end (background
+        # work that can outlive the parent's turn): those close at their own
+        # stop, or at the session's end if that stop is lost (final pass).
         running = select(FleetSubagent.agent_id).where(
             FleetSubagent.account_id == account_id,
             FleetSubagent.session_id == session_id,
-            FleetSubagent.running.is_(True),
+            or_(FleetSubagent.running.is_(True), FleetSubagent.stopped_by_turn.is_(True)),
         )
         who = or_(FleetCall.agent_id.is_(None), FleetCall.agent_id.not_in(running))
     elif agent_id == "*":  # the session ended: everything still open

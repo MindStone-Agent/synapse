@@ -1192,10 +1192,10 @@ def test_a_subagents_calls_outlive_the_parents_turn(app_client, activity_on, mon
 
 def test_calls_of_a_lost_subagent_close_at_a_later_turn_or_the_session_end(app_client, activity_on):
     """Round 6: a subagent whose stop was lost kept its calls open for ever.
-    A turn's end closes calls from callers that aren't running subagents (a
-    lost one is marked stopped by the first turn end, so the next one closes
-    its calls; an id with no subagent row closes at once); the session's end
-    closes everything."""
+    A turn's end closes calls from callers that aren't subagents (an id with
+    no subagent row closes at once); a subagent's, running or marked stopped
+    by a turn, close at its own stop, or at the session's end (final pass:
+    background work can outlive several turns)."""
     from api.fleet_activity import NOT_FINISHED
 
     tok = _agent("fa-lost-sub")
@@ -1208,8 +1208,12 @@ def test_calls_of_a_lost_subagent_close_at_a_later_turn_or_the_session_end(app_c
                         _ev("turn.ended", sid, ts=_iso(t0 + timedelta(seconds=2)))])
     calls = {c.tool_use_id: c for c in _calls(sid)}
     assert calls["norow"].error == NOT_FINISHED and calls["fgcall"].finished_at is None
+    # background work can outlive several turns: still open after the next one
     _post(_tls(), tok, [_ev("turn.started", sid, ts=_iso(t0 + timedelta(seconds=3))),
                         _ev("turn.ended", sid, ts=_iso(t0 + timedelta(seconds=4)))])
+    assert next(c for c in _calls(sid) if c.tool_use_id == "fgcall").finished_at is None
+    # its stop was lost: the session's end closes it
+    _post(_tls(), tok, [_ev("session.ended", sid, ts=_iso(t0 + timedelta(seconds=6)))])
     assert next(c for c in _calls(sid) if c.tool_use_id == "fgcall").error == NOT_FINISHED
     sid2 = "s-" + uuid.uuid4().hex
     _post(_tls(), tok, [_ev("subagent.started", sid2, agent_id="bg", ts=_iso(t0)),
@@ -1233,3 +1237,17 @@ def test_a_subagents_stop_publishes_its_closed_calls(app_client, activity_on, mo
             if f["type"] == "fleet.call" and f["call"].get("status") == "error":
                 break
         assert f["type"] == "fleet.call" and f["call"]["status"] == "error"
+
+
+def test_a_background_subagents_call_stays_open_across_turns(app_client, activity_on):
+    """Final pass: a still-running background subagent's call was closed at
+    the second turn end. It stays open until the subagent's own stop."""
+    tok = _agent("fa-bg-turns")
+    sid = "s-" + uuid.uuid4().hex
+    t0 = _now() - timedelta(seconds=60)
+    _post(_tls(), tok, [_ev("subagent.started", sid, agent_id="bg", ts=_iso(t0)),
+                        _start(sid, "build", "make", agent_id="bg", ts=_iso(t0 + timedelta(seconds=1))),
+                        _ev("turn.ended", sid, ts=_iso(t0 + timedelta(seconds=2))),
+                        _ev("turn.started", sid, ts=_iso(t0 + timedelta(seconds=3))),
+                        _ev("turn.ended", sid, ts=_iso(t0 + timedelta(seconds=4)))])
+    assert next(c for c in _calls(sid) if c.tool_use_id == "build").finished_at is None
