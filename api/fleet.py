@@ -236,7 +236,9 @@ def _basename(limit: int) -> Callable[[Any], str | None]:
 
 
 _pct = _number(0, 100)
-_name = _token(64)
+# Tool, model and agent-type names. 128, not 64: MCP tool names run past 70
+# (mcp__plugin_<plugin>_<server>__<tool>), and a name over the limit is dropped whole.
+_name = _token(128)
 _word = _token(32, r"[A-Za-z0-9_-]")
 _ID = r"[A-Za-z0-9._:-]"
 _id = _token(128, _ID)

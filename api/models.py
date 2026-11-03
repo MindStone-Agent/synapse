@@ -396,7 +396,7 @@ class FleetSession(Base):
     machine: Mapped[str | None] = mapped_column(String(64), nullable=True)
     harness: Mapped[str | None] = mapped_column(String(32), nullable=True)
     cwd_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    model: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     state: Mapped[str] = mapped_column(
         Enum(*FLEET_STATES, name="fleet_state"), nullable=False, default="idle"
     )
@@ -404,12 +404,12 @@ class FleetSession(Base):
     # event (reporters fork per hook, so posts can race) can't roll it back.
     state_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     needs_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    needs_tool: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    needs_tool: Mapped[str | None] = mapped_column(String(128), nullable=True)
     context_pct: Mapped[float | None] = mapped_column(sa.Float, nullable=True)
     cost_usd: Mapped[float | None] = mapped_column(sa.Float, nullable=True)
     rate_5h_pct: Mapped[float | None] = mapped_column(sa.Float, nullable=True)
     permission_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    last_tool: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_tool: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # When the status fields and last_tool were last set, so a late event
     # can't overwrite newer values (the same guard state_at gives the state).
     status_at: Mapped[datetime | None] = _ts_nullable()
@@ -488,7 +488,7 @@ class FleetCall(Base):
     session_id: Mapped[str] = mapped_column(String(128), nullable=False)
     tool_use_id: Mapped[str] = mapped_column(String(128), nullable=False)
     agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    tool_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    tool_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     input_preview: Mapped[str | None] = mapped_column(Text, nullable=True)
     input_truncated: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=sa.false()
@@ -547,7 +547,7 @@ class FleetSubagent(Base):
     )
     session_id: Mapped[str] = mapped_column(String(128), nullable=False)
     agent_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    agent_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    agent_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
     description: Mapped[str | None] = mapped_column(String(240), nullable=True)
     # The tree: which agent launched it, and through which Agent tool call.
     parent_agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True)

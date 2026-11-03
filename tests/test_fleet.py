@@ -1361,3 +1361,16 @@ def test_ws_closes_when_the_session_ends(app_client, monkeypatch):
         th.start()
         th.join(10)
         assert got.get("code") == 1008, "socket still open after its session expired"
+
+
+def test_long_mcp_tool_names_are_kept():
+    """#144 review: real MCP tool names run 73 to 78 characters, which the old
+    64 limit dropped whole, so the board showed no last tool."""
+    from api.fleet import clean_event
+
+    name = "mcp__plugin_adobe-for-creativity_Adobe_for_creativity__complete_authentication"
+    ev = clean_event({"type": "tool", "session_id": "s1", "payload": {"tool_name": name}}, _now())
+    assert ev.payload == {"tool_name": name}
+    ev = clean_event({"type": "tool", "session_id": "s1",
+                      "payload": {"tool_name": "x" * 129}}, _now())
+    assert ev.payload == {}
