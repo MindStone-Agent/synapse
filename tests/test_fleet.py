@@ -12,6 +12,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta, timezone
@@ -269,6 +270,7 @@ def test_batch_limits(app_client):
     big = [_ev("task.created", sid, payload={"task_id": "t", "subject": "x" * 700})] * 100
     assert len(json.dumps({"events": big})) > 64 * 1024
     assert _post(app_client, tok, big).status_code == 413
+    _clear_limit()  # a full batch costs the whole burst (one token per event)
     assert _post(app_client, tok, [_ev("turn.started", sid)] * 100).status_code == 202
 
 
@@ -385,7 +387,8 @@ def test_task_subject_secrets_are_redacted(app_client):
 # --- The admin:* invariant -------------------------------------------------
 
 
-@pytest.mark.parametrize("scope,handle", [("admin:*", "fl-adm-a"), ("*:*", "fl-adm-w")])
+@pytest.mark.parametrize("scope,handle", [("admin:*", "fl-adm-a"), ("*:*", "fl-adm-w"),
+                                          ("*", "fl-adm-s")])
 def test_cli_refuses_admin_scopes(app_client, scope, handle):
     _admin("add-account", "--kind", "agent", "--handle", handle)
     rc, out = _admin_rc("issue-token", "--account", handle, "--scopes", f"channel:x:read,{scope}")
@@ -395,19 +398,21 @@ def test_cli_refuses_admin_scopes(app_client, scope, handle):
 
 def test_validator_matches_the_old_admin_matcher_and_admin_scopes_grant_nothing():
     """grants_admin() is true exactly where the matcher used to let a scope pass
-    admin:* (admin:* and *:*), and an agent holding one now gets nothing from it."""
+    admin:* (admin:* and *:*), plus a bare `*` (Aegis, #34), and an agent holding
+    one now gets nothing from it."""
     from api.auth.dependency import AuthContext, _scope_matches
     from api.auth.scopes import grants_admin
     from api.models import Account
 
     agent = Account(kind="agent", handle="x", display_name="x")
-    for scope in ("admin:*", "*:*", "channel:*:read", "*:x", "admin:x", "dm:*:*", "*:*:*"):
+    for scope in ("admin:*", "*:*", "channel:*:read", "*:x", "admin:x", "dm:*:*", "*:*:*", "*"):
         old_rule = scope == "admin:*" or _scope_matches(scope, "admin:*")
-        assert grants_admin(scope) == old_rule, scope
+        assert grants_admin(scope) == (old_rule or scope == "*"), scope
         ctx = AuthContext(account=agent, scopes=[scope], via="bearer")
         assert not ctx.has_scope("admin:*"), scope
-    ctx = AuthContext(account=agent, scopes=["admin:*", "*:*"], via="bearer")
+    ctx = AuthContext(account=agent, scopes=["admin:*", "*:*", "*"], via="bearer")
     assert not ctx.has_scope("channel:team-ops:read") and not ctx.has_scope("dm:a:post")
+    assert not ctx.has_scope("fleet")  # a bare `*` would match a one-segment scope
     ctx = AuthContext(account=agent, scopes=["channel:*:read"], via="bearer")
     assert ctx.has_scope("channel:team-ops:read") and not ctx.has_scope("channel:team-ops:post")
 
@@ -419,7 +424,7 @@ def test_admin_api_refuses_admin_scopes(app_client, monkeypatch):
     _agent("fl-adm-api")
     monkeypatch.setattr(get_settings(), "admin_handles", "fl-root")
     human = _login(app_client, "fl-root")
-    for scope in ("admin:*", "*:*"):
+    for scope in ("admin:*", "*:*", "*"):
         r = human.post("/v1/admin/tokens", json={"account_handle": "fl-adm-api",
                                                   "scopes": ["channel:x:read", scope]})
         assert r.status_code == 400, r.text
@@ -754,7 +759,9 @@ def test_redaction_catches_secrets_and_spares_identifiers():
     for kept in ("Fix api/routes/fleet_router_handler_thing and test_ws_refuses_an_agent_even",
                  "Make tests pass: fix the race", "mindstone-agent-console-v2-rewrite",
                  "Port src/components/settings/v2/NotificationsPanel",
-                 "id 3f2b8c1e-9d4a-4b7e-8f6a-1c2d3e4f5a6b"):
+                 "id 3f2b8c1e-9d4a-4b7e-8f6a-1c2d3e4f5a6b",
+                 "Supercalifragilisticexpialidociousness rules",
+                 "order 123456789012345678901234567890123"):
         assert subject(kept) == kept, kept
     for secret in ("pass: hunter2hunter2", "pwd=abc", "AbCdEf0123456789AbCdEf0123456789xyz",
                    "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4f",
@@ -1217,3 +1224,137 @@ def test_at_cap_events_that_dont_revive_are_still_taken(app_client, monkeypatch)
     # ...but bringing an ended one back still has to fit.
     r = _post(app_client, tok, [_ev("session.started", ended, payload={"source": "resume"})]).json()
     assert r["accepted"] == 0
+
+
+# --- #34 merge gate (Plumb's round, Hearth 2026-11-03) -----------------------
+
+
+def test_cap_counts_changes_not_states_in_one_batch(app_client, monkeypatch):
+    """Plumb sev-2: an event on a row that was already not live (here a status
+    on an ended session, which it ignores) must not lower the live count, or
+    the same batch can open sessions past the cap."""
+    from api import fleet
+    from api.db import SessionFactory
+    from api.models import FleetSession
+
+    _clear_limit()
+    monkeypatch.setattr(fleet, "MAX_LIVE_SESSIONS_PER_ACCOUNT", 2)
+    tok = _agent("fl-delta")
+    ended, live, a, b = (f"s-dl-{uuid.uuid4().hex[:8]}" for _ in range(4))
+    t0 = _now() - timedelta(seconds=60)
+    _post(app_client, tok, [_ev("turn.started", ended, ts=_iso(t0)),
+                            _ev("session.ended", ended, ts=_iso(t0 + timedelta(seconds=1)))])
+    assert _post(app_client, tok, [_ev("turn.started", live)]).json()["accepted"] == 1
+    body = _post(app_client, tok, [_ev("status", ended, payload={"context_pct": 5}),
+                                   _ev("status", ended, payload={"context_pct": 6}),
+                                   _ev("turn.started", a), _ev("turn.started", b)]).json()
+    assert [r["index"] for r in body["rejected"]] == [3], body
+    with SessionFactory() as db:
+        acc_rows = db.query(FleetSession).filter(
+            FleetSession.session_id.in_([ended, live, a, b])).all()
+        assert sorted(s.session_id for s in acc_rows if s.state != "ended") == sorted([live, a])
+
+
+def test_rate_limit_charges_per_event(app_client, monkeypatch):
+    """Plumb sev-2: the bucket is charged one token per event, so a 100-event
+    batch costs what it does to ingest; a batch the bucket can't cover is
+    refused whole and spends nothing past the request's first token."""
+    from api import fleet
+    from api.routes import fleet as fleet_routes
+
+    monkeypatch.setattr(fleet_routes, "limiter", fleet.RateLimiter(burst=10, refill=0.01))
+    tok = _agent("fl-perev")
+    sid = "s-" + uuid.uuid4().hex
+    assert _post(app_client, tok, [_ev("turn.started", sid)] * 6).status_code == 202  # 4 left
+    r = _post(app_client, tok, [_ev("turn.started", sid)] * 5)  # 1 + 4 needed, 3 left after 1
+    assert r.status_code == 429 and int(r.headers["retry-after"]) >= 1
+    assert _post(app_client, tok, [_ev("turn.started", sid)] * 3).status_code == 202  # 1 + 2
+    assert _post(app_client, tok, [_ev("turn.started", sid)]).status_code == 429
+
+
+def test_bucket_cost_and_clamp():
+    from api.fleet import RateLimiter
+
+    b = RateLimiter(burst=10, refill=1.0)
+    assert b.check("k", 0.0, cost=7) == 0
+    assert b.check("k", 0.0, cost=4) == pytest.approx(1.0)  # 3 left, 4 needed
+    assert b.check("k", 0.0, cost=3) == 0
+    assert b.check("k", 100.0, cost=50) == 0  # clamped to the burst, never unpayable
+
+
+def test_redaction_runs_before_the_cut():
+    """Plumb sev-3: redacting a cut value let a second secret slide into the
+    window once the first shrank to "[redacted]", too short to match whole."""
+    from api.fleet import clean_event
+
+    def subject(s):
+        ev = clean_event({"type": "task.created", "session_id": "s1",
+                          "payload": {"task_id": "t", "subject": s}}, _now())
+        return ev.payload.get("subject")
+
+    out = subject("sk-" + "A" * 385 + " ghp_" + "B" * 36)
+    assert "ghp_" not in out and "B" not in out, out
+    cwd = clean_event({"type": "session.started", "session_id": "s1",
+                       "payload": {"cwd_name": "/w/" + "sk-" + "C" * 600}}, _now())
+    assert "C" not in (cwd.payload.get("cwd_name") or "")
+
+
+def test_cut_drops_a_split_word():
+    from api.fleet import _cut
+
+    assert _cut("hello worldwide", 8) == "hello"
+    assert _cut("hello world", 5) == "hello"
+    assert _cut("hello world", 6) == "hello"
+    assert _cut("abc", 10) == "abc"
+    assert _cut("[redacted] tail", 6) == ""
+
+
+def test_jwt_rule_is_linear_on_a_long_run():
+    import time as _time
+
+    from api.fleet import redact
+
+    # "eyJ" repeated: every repeat is a rule start inside one run, so an
+    # unbounded, unguarded rule rescans to the end from each (0.7 s here, more
+    # under load); the left guard and the bound make it one pass (5 ms).
+    t = _time.perf_counter()
+    redact("eyJ" * 21000)
+    redact("eyJ" + "a" * 60000)
+    redact("eyJaaaaaaaaa." * 5000)
+    assert _time.perf_counter() - t < 0.25
+
+
+def test_ws_closes_when_the_session_ends(app_client, monkeypatch):
+    """Plumb sev-3: the board socket re-checks its session, so a session that
+    expires (or whose row is revoked) closes it with 1008 instead of streaming
+    until the client goes away. (Logout only clears the cookie today; it
+    doesn't revoke the row, so it can't be the trigger here.)"""
+    from starlette.websockets import WebSocketDisconnect
+
+    from api.db import SessionFactory
+    from api.models import Account, HumanSession
+    from api.routes import fleet as fleet_routes
+
+    monkeypatch.setattr(fleet_routes, "WS_RECHECK_S", 0.2)
+    _human("fl-h-out")
+    human = _login(app_client, "fl-h-out")
+    with human.websocket_connect("/v1/fleet/ws") as ws:
+        assert ws.receive_json()["type"] == "hello"
+        with SessionFactory() as db:
+            acc = db.query(Account).filter_by(handle="fl-h-out").one()
+            for s in db.query(HumanSession).filter_by(account_id=acc.id):
+                s.expires_at = _now() - timedelta(seconds=1)
+            db.commit()
+        got: dict[str, int] = {}
+
+        def read() -> None:  # bounded, so a socket that never closes fails, not hangs
+            try:
+                while True:
+                    ws.receive_json()
+            except WebSocketDisconnect as e:
+                got["code"] = e.code
+
+        th = threading.Thread(target=read, daemon=True)
+        th.start()
+        th.join(10)
+        assert got.get("code") == 1008, "socket still open after its session expired"

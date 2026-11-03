@@ -51,7 +51,7 @@ class AuthContext:
         # (synapse#31): no agent token may carry one, and one that reached the
         # table anyway (direct SQL, a restored backup) grants nothing.
         for granted in self.scopes:
-            if granted == "admin:*" or _scope_matches(granted, "admin:*"):
+            if granted in ("admin:*", "*") or _scope_matches(granted, "admin:*"):
                 continue
             if granted == scope or _scope_matches(granted, scope):
                 return True

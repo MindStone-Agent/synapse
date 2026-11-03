@@ -87,16 +87,6 @@ def _plain(v: str) -> str:
     )
 
 
-def _text(limit: int) -> Callable[[Any], str | None]:
-    def clean(v: Any) -> str | None:
-        if not isinstance(v, str):
-            return None
-        v = _plain(v[: limit * 4]).strip()
-        return v[:limit] or None
-
-    return clean
-
-
 def _token(limit: int, pattern: str = r"[A-Za-z0-9._:@/+\[\]-]") -> Callable[[Any], str | None]:
     """A name or id: no spaces, no free text. Anything else is dropped whole."""
     rx = re.compile(f"{pattern}{{1,{limit}}}")
@@ -143,39 +133,62 @@ def _integer(lo: int, hi: int) -> Callable[[Any], int | None]:
 # 32-character run of letters and digits (base64 or hex, no - / _), with both,
 # so kebab-case names, paths, UUIDs and test_names_like_this survive. "pass:"
 # needs an 8-character value, so "make tests pass: fix" survives too.
+# Every pattern is linear (bounded repeats, a left guard where a rule could
+# restart inside a long run), because redaction now runs over the whole value
+# before it's cut, up to the 64 KB body cap.
 _SECRETISH = re.compile(
     r"(?i)(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
     r"|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}"
-    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
-    r"|sk_(?:live|test)_[A-Za-z0-9]{8,}|[a-z][a-z0-9+.-]*://[^\s:/@]+:[^\s@]+@"
+    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,4096}"
+    r"|sk_(?:live|test)_[A-Za-z0-9]{8,}"
+    r"|\b[a-z][a-z0-9+.-]{0,15}://[^\s:/@]{1,256}:[^\s@]{1,256}@"
     r"|bearer\s+\S{16,}"
     r"|\b(?:password|passwd|pwd|secret|token|api[_-]?key)\s*=\s*\S+"
-    r"|\b(?:password|passwd|pwd|pass|secret|token|api[_-]?key)\s*:\s*\S{8,}"
-    r"|(?=[A-Za-z0-9+=]*[0-9])(?=[A-Za-z0-9+=]*[A-Za-z])[A-Za-z0-9+=]{32,})"
+    r"|\b(?:password|passwd|pwd|pass|secret|token|api[_-]?key)\s*:\s*\S{8,})"
 )
+_LONG_RUN = re.compile(r"[A-Za-z0-9+=]{32,}")
+_HAS_DIGIT = re.compile(r"[0-9]")
+_HAS_ALPHA = re.compile(r"[A-Za-z]")
+
+
+def redact(v: str) -> str:
+    v = _SECRETISH.sub("[redacted]", v)
+    return _LONG_RUN.sub(
+        lambda m: "[redacted]" if _HAS_DIGIT.search(m[0]) and _HAS_ALPHA.search(m[0]) else m[0],
+        v,
+    )
+
+
+def _cut(v: str, limit: int) -> str:
+    """Cut to `limit`, dropping a word the cut would split: the fragment of a
+    secret too long to have matched whole must not survive."""
+    if len(v) <= limit:
+        return v
+    head = v[:limit]
+    if not v[limit].isspace():
+        head = re.sub(r"\S+$", "", head)
+    return head.rstrip()
 
 
 def _redacted(limit: int) -> Callable[[Any], str | None]:
-    text = _text(400)
+    """Free text: redact the whole value (bounded by the body cap), then cut."""
 
     def clean(v: Any) -> str | None:
-        v = text(v)
-        if v is None:
+        if not isinstance(v, str):
             return None
-        return _SECRETISH.sub("[redacted]", v)[:limit] or None
+        v = _plain(v).strip()
+        return _cut(redact(v), limit) or None
 
     return clean
 
 
 def _basename(limit: int) -> Callable[[Any], str | None]:
-    text = _text(limit * 4)
-    redact = _redacted(limit)
+    redact_cut = _redacted(limit)
 
     def clean(v: Any) -> str | None:
-        v = text(v)
-        if v is None:
+        if not isinstance(v, str):
             return None
-        return redact(re.split(r"[\\/]", v.rstrip("/\\"))[-1])
+        return redact_cut(re.split(r"[\\/]", _plain(v).strip().rstrip("/\\"))[-1])
 
     return clean
 
@@ -481,21 +494,17 @@ def _ingest_once(db, account_id, events, now):  # type: ignore[no-untyped-def]
     for index, ev in events:
         s = rows.get(ev.session_id)
         if s is not None:
-            if not _is_live(s, now) and _revives(s, ev):
+            was = _is_live(s, now)
+            if not was and _revives(s, ev) and live >= cap:
                 # Ended or stale, and this event would bring it back: it has to
                 # fit under the cap, the same as a new session.
-                if live >= cap:
-                    rejected.append({"index": index, "reason": TOO_MANY})
-                    continue
-                touched[ev.session_id] = s
-                apply_event(s, ev)
-                if _is_live(s, now):
-                    live += 1
-            else:
-                touched[ev.session_id] = s
-                apply_event(s, ev)
-                if not _is_live(s, now):
-                    live -= 1
+                rejected.append({"index": index, "reason": TOO_MANY})
+                continue
+            touched[ev.session_id] = s
+            apply_event(s, ev)
+            # Count the change, not the state: a no-op on a row that was never
+            # live must not lower the count.
+            live += int(_is_live(s, now)) - int(was)
         else:
             if live >= cap:
                 rejected.append({"index": index, "reason": TOO_MANY})
@@ -699,13 +708,16 @@ class RateLimiter:
         self.refill = refill
         self._buckets: dict[object, tuple[float, float]] = {}  # key -> (tokens, at)
 
-    def check(self, key: object, t: float) -> float:
+    def check(self, key: object, t: float, cost: float = 1.0) -> float:
+        """Spend `cost` tokens (one per event, so a 100-event batch costs what
+        it does to ingest), or return the seconds until that many are free."""
         tokens, at = self._buckets.get(key, (float(self.burst), t))
         tokens = min(float(self.burst), tokens + (t - at) * self.refill)
-        if tokens < 1.0:
+        cost = min(cost, float(self.burst))
+        if tokens < cost:
             self._buckets[key] = (tokens, t)
-            return (1.0 - tokens) / self.refill
-        self._buckets[key] = (tokens - 1.0, t)
+            return (cost - tokens) / self.refill
+        self._buckets[key] = (tokens - cost, t)
         if len(self._buckets) > 10_000:
             # A full bucket is the same as no entry; drop those.
             full = [k for k, (n, a) in self._buckets.items()

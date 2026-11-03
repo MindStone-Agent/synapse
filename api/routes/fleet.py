@@ -44,6 +44,20 @@ router = APIRouter(prefix="/v1/fleet", tags=["fleet"])
 
 limiter = fleet.RateLimiter()
 
+# How often an open board socket re-checks the session it was opened with: a
+# logout, an expiry or an archived account closes it within this long.
+WS_RECHECK_S = 60.0
+
+_RATE_DETAIL = "Rate limit: burst 100 events, then 20 a second per token"
+
+
+def _too_fast(wait: float) -> JSONResponse:
+    return JSONResponse(
+        {"detail": _RATE_DETAIL},
+        status_code=429,
+        headers={"Retry-After": str(max(1, math.ceil(wait)))},
+    )
+
 
 def require_agent(ctx: AuthContext = Depends(get_current_auth)) -> AuthContext:
     if ctx.account.kind != "agent" or ctx.via != "bearer":
@@ -73,6 +87,20 @@ async def _read_capped(request: Request) -> bytes:
     return bytes(buf)
 
 
+def _clean_all(items, now):  # type: ignore[no-untyped-def]
+    """Sanitise every event. Redaction is linear but runs over up to 64 KB, so
+    it runs here, in the threadpool, not on the event loop."""
+    valid: list[tuple[int, fleet.CleanEvent]] = []
+    rejected: list[dict[str, object]] = []
+    for i, item in enumerate(items):
+        result = fleet.clean_event(item, now)
+        if isinstance(result, str):
+            rejected.append({"index": i, "reason": result})
+        else:
+            valid.append((i, result))
+    return valid, rejected
+
+
 def _ingest_and_cards(account_id, events, now):  # type: ignore[no-untyped-def]
     with SessionFactory() as db:
         ids, rejected = fleet.ingest(db, account_id, events, now)
@@ -81,13 +109,12 @@ def _ingest_and_cards(account_id, events, now):  # type: ignore[no-untyped-def]
 
 @router.post("/events", status_code=202)
 async def post_events(request: Request, ctx: AuthContext = Depends(require_agent)) -> JSONResponse:
+    # Charged per event: one token before the body is read (so an empty or
+    # broken request still costs something), the rest once the batch size is
+    # known. A batch the bucket can't cover is refused whole.
     wait = limiter.check(ctx.token_id, time.monotonic())
     if wait:
-        return JSONResponse(
-            {"detail": "Rate limit: burst 100, then 20 requests a second per token"},
-            status_code=429,
-            headers={"Retry-After": str(max(1, math.ceil(wait)))},
-        )
+        return _too_fast(wait)
     raw = await _read_capped(request)
     try:
         body = json.loads(raw)
@@ -98,16 +125,14 @@ async def post_events(request: Request, ctx: AuthContext = Depends(require_agent
     items = body["events"]
     if len(items) > fleet.MAX_EVENTS_PER_REQUEST:
         raise HTTPException(status_code=413, detail="At most 100 events per request")
+    if len(items) > 1:
+        rest = min(len(items), limiter.burst) - 1
+        wait = limiter.check(ctx.token_id, time.monotonic(), cost=rest)
+        if wait:
+            return _too_fast(wait)
 
     now = fleet.now_utc()
-    valid: list[tuple[int, fleet.CleanEvent]] = []
-    rejected: list[dict[str, object]] = []
-    for i, item in enumerate(items):
-        result = fleet.clean_event(item, now)
-        if isinstance(result, str):
-            rejected.append({"index": i, "reason": result})
-        else:
-            valid.append((i, result))
+    valid, rejected = await run_in_threadpool(_clean_all, items, now)
 
     if valid:
         cards, refused = await run_in_threadpool(_ingest_and_cards, ctx.account.id, valid, now)
@@ -201,7 +226,20 @@ async def fleet_stream(websocket: WebSocket) -> None:
         while True:
             await websocket.receive_text()
 
-    tasks = {asyncio.create_task(pump()), asyncio.create_task(drain())}
+    async def recheck() -> None:
+        # The handshake proved the session once; a logout, an expiry or an
+        # archived account must not leave the board streaming.
+        while True:
+            await asyncio.sleep(WS_RECHECK_S)
+            if not await run_in_threadpool(_session_still_human, raw_session):
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="session ended")
+                return
+
+    tasks = {
+        asyncio.create_task(pump()),
+        asyncio.create_task(drain()),
+        asyncio.create_task(recheck()),
+    }
     try:
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for t in pending:
@@ -216,6 +254,15 @@ async def fleet_stream(websocket: WebSocket) -> None:
             await websocket.close()
         except Exception:
             pass
+
+
+def _session_still_human(raw_session: str) -> bool:
+    with SessionFactory() as db:
+        try:
+            ctx = _resolve_session(raw_session, db)
+        except Exception:
+            return False
+        return ctx.account.kind == "human"
 
 
 async def prune_loop() -> None:

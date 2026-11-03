@@ -425,8 +425,9 @@ class FleetSession(Base):
     open_tasks: Mapped[list[dict[str, Any]]] = mapped_column(
         JSON, nullable=False, default=list, doc="At most 20 {task_id, subject}."
     )
-    # Ids seen finishing before they were seen starting ("s:<agent>", "t:<task>"),
-    # so the late start is ignored. At most 64.
+    # Subagent ids seen stopping before they were seen starting ("s:<agent>"),
+    # so the late start is ignored. At most 64. (Tasks have none: completing a
+    # task that isn't open is a no-op, Hearth's call on #31.)
     tombstones: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     started_at: Mapped[datetime] = _ts_default()
     last_event_at: Mapped[datetime] = mapped_column(
@@ -461,6 +462,9 @@ class FleetEvent(Base):
     )
     machine: Mapped[str | None] = mapped_column(String(64), nullable=True)
     harness: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # UNVERIFIED: chosen by the reporter, not proven by the token. A display
+    # and counting value only; never use it to route, filter or authorize
+    # (Aegis, #34). The account is the token's.
     agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     parent_agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
