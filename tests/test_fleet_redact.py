@@ -174,3 +174,62 @@ def test_every_one_line_fixture_survives_a_hard_cut_through_it(case):
     for k in (1, len(s) // 2, max(1, len(s) - 8)):
         text = "," * (fleet_redact._CHUNK - k) + s + "," * 1200
         assert case["leak"] not in redact_preview(text), (case["name"], k)
+
+
+KEY_LINES = [("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" + f"{i:02d}" + "ab/cd+efGhIjKlMnOpQrStUvWx")[:64]
+             for i in range(26)]
+
+
+@pytest.mark.parametrize("n", [9, 26])
+@pytest.mark.parametrize("form", ["arrow", "cat-n", "json-escaped", "raw"])
+def test_a_truncated_private_key_is_redacted_in_every_tool_format(form, n):
+    """Round 4: a key with no END line, as a Read tool shows it ("N→"),
+    `cat -n` shows it, JSON-escaped, or raw; 9 lines fit in a chunk, 26 don't."""
+    lines = KEY_LINES[:n]
+    if form == "arrow":
+        body = "\n".join(f"{i + 2:6d}\u2192{x}" for i, x in enumerate(lines))
+        text = f"     1\u2192-----BEGIN PRIVATE KEY-----\n{body}\n"
+    elif form == "cat-n":
+        body = "\n".join(f"{i + 2:6d}\t{x}" for i, x in enumerate(lines))
+        text = f"     1\t-----BEGIN PRIVATE KEY-----\n{body}\n"
+    elif form == "json-escaped":
+        text = '{"k": "-----BEGIN PRIVATE KEY-----\\n' + "\\n".join(lines) + '"}'
+    else:
+        text = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n"
+    out = redact_preview(text)
+    assert not [x for x in lines if x[8:40] in out], form
+
+
+def test_prose_after_a_key_with_no_end_is_kept():
+    out = redact_preview("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n"
+                         "Now I will run the test suite\nAll 42 tests passed\n")
+    assert "MIIEvQIB" not in out and "Now I will run the test suite" in out and "42 tests" in out
+
+
+def test_minified_json_is_cut_after_a_delimiter_not_inside_a_value():
+    from api.fleet_redact import _CHUNK, _chunks
+
+    text = '{"a":"' + "x" * 700 + '","access_token":"' + "AbC1" * 40 + '","b":"' + "y" * 900 + '"}'
+    pieces = _chunks(text)
+    assert "".join(pieces) == text
+    assert all(len(p) <= _CHUNK for p in pieces)
+    assert pieces[0][-1] in "\"'<>`\\"
+
+
+def test_a_window_edge_does_not_split_a_token():
+    """Round 4: a seam window starting mid-token made the scrubber treat the
+    token's tail as standalone, so the whole value no longer propagated."""
+    value = "40qk27xxgljt6je59crma10r-Fk178bgi"
+    for pad in range(0, 1100, 37):
+        text = ("lorem ipsum dolor sit amet " * 60)[:pad] + f"\npassword: {value}\n" \
+            + "filler words here " * 150 + f"echo {value}\n" + "more filler " * 50
+        assert value[:8] not in redact_preview(text), pad
+
+
+def test_snap_moves_window_edges_out_to_a_boundary():
+    from api.fleet_redact import _snap
+
+    text = "alpha beta40qk27xxgljt6je59 gamma"
+    lo, hi = _snap(text, text.index("40qk") + 3, text.index("gamma") + 2)
+    assert text[lo:hi] == "beta40qk27xxgljt6je59 gamma"
+    assert _snap("x" * 300, 150, 160) == (150, 160)  # no boundary within 64: unchanged

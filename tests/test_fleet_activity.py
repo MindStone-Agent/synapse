@@ -1021,7 +1021,9 @@ def test_an_http_session_replayed_over_tls_unlocks_no_activity(app_client, activ
     assert stolen
     replay = TestClient(app, base_url="https://testserver", cookies={SESSION_COOKIE_NAME: stolen})
     assert replay.get(f"/v1/fleet/calls/{c.id}").status_code == 403
-    assert replay.get("/v1/fleet/agents").json()["activity"] is False
+    agents = replay.get("/v1/fleet/agents").json()
+    assert agents["activity"] is False
+    assert agents["activity_note"].startswith("Sign in again here")
     with replay.websocket_connect("wss://testserver/v1/fleet/ws") as ws:
         assert ws.receive_json()["activity"] is False
     assert _login_tls("fa-replay-viewer").get(f"/v1/fleet/calls/{c.id}").status_code == 200

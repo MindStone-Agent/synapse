@@ -121,10 +121,14 @@ def activity_transport(request: Request) -> str | None:
     return None if secure_transport(request) else "activity needs TLS"
 
 
-def activity_note(account: object, secure: bool) -> str | None:
-    """For a viewer on the plain listener: where activity is."""
-    if secure or not fleet_activity.can_view(account):
+def activity_note(account: object, request_tls: bool, session_tls: bool) -> str | None:
+    """For a viewer who can't see activity here: where it is, or (already on
+    https, but signed in over plain http, as every session from before the
+    deploy is) that they need to sign in again."""
+    if (request_tls and session_tls) or not fleet_activity.can_view(account):
         return None
+    if request_tls:
+        return "Sign in again here to see activity: this session was signed in over plain http."
     url = get_settings().fleet_activity_url.strip()
     if url:
         return f"Activity is available over https at {url}"
@@ -242,7 +246,8 @@ def list_agents(
     latest), the others as previous sessions, and for activity viewers the
     current session's subagent tree."""
     now = fleet.now_utc()
-    secure = secure_transport(request) and ctx.session_tls
+    request_tls = secure_transport(request)
+    secure = request_tls and ctx.session_tls
     viewer = fleet_activity.can_view(ctx.account) and secure
     by_handle: dict[str, list[dict[str, object]]] = {}
     for c in fleet.board(db, now, include_ended=True):
@@ -264,7 +269,7 @@ def list_agents(
     return {
         "agents": panels,
         "activity": viewer,
-        "activity_note": activity_note(ctx.account, secure),
+        "activity_note": activity_note(ctx.account, request_tls, ctx.session_tls),
         "dm_slugs": fleet.dm_slugs(db, ctx.account.id),
         "now": fleet.iso(now),
         "stale_after_s": int(fleet.STALE_AFTER.total_seconds()),
@@ -465,7 +470,7 @@ def _session_access(raw_session: str) -> bool | None:
             return None
         if ctx.account.kind != "human":
             return None
-        return fleet_activity.can_view(ctx.account) and ctx.session_tls
+        return fleet_activity.can_view(ctx.account)
 
 
 async def prune_loop() -> None:

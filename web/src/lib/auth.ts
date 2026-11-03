@@ -46,8 +46,11 @@ export function useLogout() {
     // Drop everything cached for this person (Fleet activity included), so the
     // next sign-in on this tab fetches, and is audited, for itself.
     onSuccess: () => {
-      qc.clear()
-      void qc.invalidateQueries({ queryKey: ['auth', 'me'] })
+      // Signed-out first, so RequireAuth sees it and goes to /login (a bare
+      // clear() drops the query without telling its observers, round 4);
+      // then everything else cached for this person, Fleet activity included.
+      qc.setQueryData(['auth', 'me'], null)
+      qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'auth' })
     },
   })
 }
