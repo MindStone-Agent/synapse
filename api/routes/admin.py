@@ -35,6 +35,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from api.auth.dependency import AuthContext, require_admin
+from api.auth.scopes import AdminScopeRefused, refuse_admin_scopes
 from api.auth.passwords import hash_password
 from api.auth.tokens import generate_token, sha256_hash
 from api.db import get_session
@@ -537,6 +538,10 @@ def issue_token(
         raise HTTPException(status_code=400, detail="Tokens are for agents only")
     if not body.scopes:
         raise HTTPException(status_code=400, detail="At least one scope required")
+    try:
+        refuse_admin_scopes(body.scopes)
+    except AdminScopeRefused as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
 
     raw = generate_token()
     tok = AgentToken(

@@ -7,6 +7,7 @@ import { AdminAccountsPage } from './pages/AdminAccountsPage'
 import { AdminChannelsPage } from './pages/AdminChannelsPage'
 import { AdminTokensPage } from './pages/AdminTokensPage'
 import { ChannelPage } from './pages/ChannelPage'
+import { FleetPage } from './pages/FleetPage'
 import { HomePage } from './pages/HomePage'
 import { LoginPage } from './pages/LoginPage'
 
@@ -32,6 +33,7 @@ function App() {
         >
           <Route index element={<HomePage />} />
           <Route path="channels/:slug" element={<ChannelPage />} />
+          <Route path="fleet" element={<FleetPage />} />
           <Route
             path="admin"
             element={

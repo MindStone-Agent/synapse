@@ -35,10 +35,12 @@ class AuthContext:
         account: Account,
         scopes: list[str] | None = None,
         via: str,
+        token_id: object | None = None,
     ) -> None:
         self.account = account
         self.scopes = scopes or []  # empty for humans (no scope-bound sessions)
         self.via = via  # "bearer" or "session"
+        self.token_id = token_id  # AgentToken.id on the bearer path; None for humans
 
     def has_scope(self, scope: str) -> bool:
         if self.account.kind == "human":
@@ -104,7 +106,7 @@ def _resolve_bearer(raw: str, db: Session) -> AuthContext:
     token.last_used_at = datetime.now(tz=timezone.utc)
     db.commit()
 
-    return AuthContext(account=account, scopes=token.scopes or [], via="bearer")
+    return AuthContext(account=account, scopes=token.scopes or [], via="bearer", token_id=token.id)
 
 
 def _resolve_session(raw: str, db: Session) -> AuthContext:

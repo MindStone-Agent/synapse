@@ -372,6 +372,92 @@ class AuditLog(Base):
     created_at: Mapped[datetime] = _ts_default()
 
 
+FLEET_STATES = ("working", "idle", "needs_you", "ended")
+
+
+class FleetSession(Base):
+    """Fleet Phase 0 (synapse#31): one row per (account, harness session).
+
+    The reporting agent's own token decides `account_id`; nothing in the event
+    body can name another account. `stale` is never stored: it is computed at
+    read time from `last_event_at`.
+    """
+
+    __tablename__ = "fleet_sessions"
+
+    id: Mapped[uuid_lib.UUID] = _uuid_pk()
+    account_id: Mapped[uuid_lib.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("accounts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    session_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    machine: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    harness: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    cwd_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    state: Mapped[str] = mapped_column(
+        Enum(*FLEET_STATES, name="fleet_state"), nullable=False, default="idle"
+    )
+    # Timestamp of the event that last set `state`, so a late-arriving older
+    # event (reporters fork per hook, so posts can race) can't roll it back.
+    state_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    needs_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    needs_tool: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    context_pct: Mapped[float | None] = mapped_column(sa.Float, nullable=True)
+    cost_usd: Mapped[float | None] = mapped_column(sa.Float, nullable=True)
+    rate_5h_pct: Mapped[float | None] = mapped_column(sa.Float, nullable=True)
+    permission_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_tool: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    subagents_open: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    open_tasks: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON, nullable=False, default=list, doc="At most 20 {task_id, subject}."
+    )
+    started_at: Mapped[datetime] = _ts_default()
+    last_event_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
+    )
+
+    __table_args__ = (
+        UniqueConstraint("account_id", "session_id", name="uq_fleet_sessions_account_session"),
+    )
+
+
+class FleetEvent(Base):
+    """Fleet Phase 0: append-only raw log of accepted events, kept 7 days.
+
+    `payload` holds only allow-listed fields; anything else was dropped
+    before insert.
+    """
+
+    __tablename__ = "fleet_events"
+
+    id: Mapped[uuid_lib.UUID] = _uuid_pk()
+    account_id: Mapped[uuid_lib.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("accounts.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    session_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    type: Mapped[str] = mapped_column(String(32), nullable=False)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_now_utc, index=True
+    )
+    machine: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    harness: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    parent_agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+
+    __table_args__ = (
+        sa.Index("ix_fleet_events_account_session", "account_id", "session_id"),
+    )
+
+
 # Make sure the type checker is happy with the cyclic forward refs above.
 __all__ = [
     "Base",
@@ -386,6 +472,9 @@ __all__ = [
     "Reaction",
     "Attachment",
     "AuditLog",
+    "FleetSession",
+    "FleetEvent",
+    "FLEET_STATES",
     "ACCOUNT_KINDS",
     "CHANNEL_KINDS",
     "MEMBERSHIP_ROLES",
