@@ -34,6 +34,113 @@ def test_ordinary_output_survives(case):
     assert redact_preview(case["input"]) == case["input"]
 
 
+# Each fixture inside JSON, the way tools print it: a service account's private_key, a
+# ConfigMap holding a file, an API answer, a tool result wrapping JSON. JSON escaping turns
+# the value's newlines into \\n, so the line rules never saw its lines: 16 of the 89 leaked
+# from all four shapes (Plumb, MindStone #290 round 3). The shared fixtures carry the
+# shapes materialised (secret_in_json, safe_in_json), so every implementation runs the same
+# inputs; this generator is what they are checked against.
+JSON_SHAPES = {
+    "json value": lambda v: json.dumps({"k": v}),
+    "json pretty": lambda v: json.dumps({"config": {"k": v}}, indent=2) + "\n",
+    "ndjson": lambda v: json.dumps({"k": v}) + "\n" + json.dumps({"a": 1}) + "\n",
+    "json with a footer": lambda v: (json.dumps({"k": v}, indent=2)
+                                     + "\n\n(Command exited with code 1)\n"),
+}
+
+
+def json_embedded(cases: list[dict], secret: bool) -> list[dict]:
+    out = []
+    for c in cases:
+        for shape, wrap in JSON_SHAPES.items():
+            case = {"name": f"{c['name']} / {shape}", "input": wrap(c["input"])}
+            if secret:  # as it appears in the JSON text, and as it would decode
+                case.update(leak=json.dumps(c["leak"])[1:-1], leak_plain=c["leak"])
+            out.append(case)
+    return out
+
+
+def test_the_json_shapes_in_the_shared_fixtures_are_current():
+    assert FIXTURES["secret_in_json"] == json_embedded(FIXTURES["secret"], secret=True)
+    assert FIXTURES["safe_in_json"] == json_embedded(FIXTURES["safe"], secret=False)
+    assert all(c["leak"] in c["input"] for c in FIXTURES["secret_in_json"])  # each can fail
+
+
+@pytest.mark.parametrize("case", FIXTURES["secret_in_json"], ids=lambda c: c["name"])
+def test_secret_shapes_inside_json_are_redacted(case):
+    out = redact_preview(case["input"])
+    assert case["leak"] not in out and case["leak_plain"] not in out
+
+
+def test_the_json_pass_keeps_a_json_document_one():
+    """A redacted value goes back re-encoded, so the JSON pass never breaks a document. (The
+    header rules after it still can: a Cookie or Bearer value's rule eats its closing quote,
+    in 4 of these cases, 8 before this pass. A preview needn't parse; it mustn't leak.)"""
+    from api.fleet_redact import _json_strings
+
+    for c in FIXTURES["secret_in_json"]:
+        if c["name"].endswith("/ json value"):
+            json.loads(_json_strings(c["input"], 0))
+
+
+@pytest.mark.parametrize("case", FIXTURES["safe_in_json"], ids=lambda c: c["name"])
+def test_ordinary_output_inside_json_survives(case):
+    assert redact_preview(case["input"]) == case["input"]
+
+
+def test_json_strings_are_decoded_to_the_bound_and_no_further():
+    """Each level of JSON-in-a-string doubles the escaping; a pgpass line is only seen by its
+    line rule once fully decoded. Levels 1 to JSON_NEST_MAX are decoded; at the bound the
+    pass leaves the text to the rules as it stands, so its cost stays bounded."""
+    from api.fleet_redact import JSON_NEST_MAX, _json_strings
+
+    v = "db.local:5432:appdb:app:PgP4ssw0rd!\n"
+    assert "PgP4ssw0rd" in redact_preview(json.dumps({"k": v}).replace('"', "'"))  # needs decoding
+    for _ in range(4):  # the bound Hearth set (#31), not JSON_NEST_MAX: a test sized by the
+        v = json.dumps({"k": v})  # constant it checks passes whatever the constant is
+        assert "PgP4ssw0rd" not in redact_preview(v)
+    assert JSON_NEST_MAX == 4 and _json_strings(v, JSON_NEST_MAX) == v
+
+
+def test_an_unchanged_json_value_keeps_its_escapes():
+    """Only a value the rules changed is re-encoded; the rest stays byte for byte."""
+    text = '{"k": "caf\\u00e9 au lait, \\/ path \\t tab"}'
+    assert redact_preview(text) == text
+
+
+@pytest.mark.parametrize("case", [c for c in FIXTURES["secret"] if "\n" in c["input"]],
+                         ids=lambda c: c["name"])
+def test_windows_line_endings_inside_a_json_value(case):
+    """A decoded value's \\r\\n is normalised too, or `$` misses before the \\r."""
+    text = json.dumps({"k": case["input"].replace("\n", "\r\n")})
+    out = redact_preview(text)
+    assert case["leak"] not in out and json.dumps(case["leak"])[1:-1] not in out
+
+
+def test_an_unterminated_json_string_stays_linear():
+    """Cairn's review of #40: the literal pattern was tried from every quote, and a literal
+    with no closing quote scanned to the end of its line each time (64 KB of \\" took 8.3 s)."""
+    for text in ('"' + '\\"' * 32768, ('"' + "x" * 50) * 1300, '"' + "a" * 65000):
+        t = time.perf_counter()
+        redact_preview(text)
+        assert time.perf_counter() - t < 1.0, text[:20]
+
+
+def test_a_redacted_value_with_a_lone_surrogate_escape_stays_utf8():
+    """Cairn's review of #40: \\ud800 decoded, then re-encoded raw, made the text unencodable
+    (on the server: the database write, so the whole batch)."""
+    out = redact_preview('{"x": "\\ud800 AKIAIOSFODNN7EXAMPLE and more"}')
+    assert "AKIAIOSFODNN7EXAMPLE" not in out
+    out.encode("utf-8")
+
+
+def test_many_json_strings_stay_fast():
+    text = json.dumps({f"k{i}": f"value number {i} with words" for i in range(5000)}, indent=2)
+    t = time.perf_counter()
+    assert redact_preview(text) == text
+    assert time.perf_counter() - t < 2.0
+
+
 ADVERSARIAL = [
     "eyJ" * 21000,
     "A" * 64000,
