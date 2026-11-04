@@ -516,6 +516,28 @@ def _redact_core(text: str) -> str:
 # it (tried from every quote, 64 KB of \\" took 8.3 s: Cairn's review of #40).
 _JSON_STRING = re.compile(r'"(?:[^"\\\n]|\\.){0,65536}"|"[^\n]*')
 JSON_NEST_MAX = 4
+_PARTIAL_U = re.compile(r"\\u[0-9a-fA-F]{0,3}\Z")
+
+
+def _backslashes_before(s: str, i: int) -> int:
+    return i - len(s[:i].rstrip("\\"))
+
+
+def _cut_literal(lit: str) -> tuple[str, str] | None:
+    """None for a literal that ends with its closing quote. For one that doesn't (the text was
+    cut inside it), what to decode, closed with a quote, and the escape the cut split, if any:
+    a lone backslash, or \\u and up to three hex digits. A backslash is an escape's start only
+    after an even run of them."""
+    if len(lit) > 1 and lit.endswith('"') and _backslashes_before(lit, len(lit) - 1) % 2 == 0:
+        return None
+    partial = ""
+    if _backslashes_before(lit, len(lit)) % 2:
+        partial = "\\"
+    else:
+        m = _PARTIAL_U.search(lit)
+        if m and _backslashes_before(lit, m.start()) % 2 == 0:
+            partial = m.group(0)
+    return lit[: len(lit) - len(partial)] + '"', partial
 
 
 _MARKER = re.compile(r"\[REDACTED[A-Z-]{0,40}\]")
@@ -547,18 +569,25 @@ def _json_strings(text: str, depth: int) -> str:
     leaked from inside a JSON value: Plumb, MindStone #290 round 3). Each
     literal that decodes to a string is redacted as text of its own (its own
     JSON strings first, to JSON_NEST_MAX deep) and put back, re-encoded, only
-    if that changed it. Past the depth, or on a literal that doesn't decode,
-    the text is left to the rules as it stands. A stray quote earlier on a line (5" long)
+    if that changed it. A literal the text was cut inside (no closing quote) is
+    decoded as far as it goes and put back without one. Past the depth, or on a
+    literal that doesn't decode, the text is left to the rules as it stands. A stray quote earlier on a line (5" long)
     pairs with the next one, so the value after it is left to the rules too."""
     if depth >= JSON_NEST_MAX or '"' not in text:
         return text
 
     def sub(m: re.Match[str]) -> str:
         lit = m.group(0)
-        if len(lit) < 8 or not lit.endswith('"'):  # short, or unterminated
+        if len(lit) < 8:
             return lit
+        # Unterminated: a tool that caps its output (web_fetch's maxChars) cut the document
+        # inside the value, often just before its closing quote, where the whole secret is
+        # still there (16 of 89 went out whole: MindStone #290 round 5). Decode what there
+        # is, with an escape the cut split set aside and put back as it was.
+        cut = _cut_literal(lit)
+        body, partial = cut if cut else (lit, "")
         try:
-            value = json.loads(lit)
+            value = json.loads(body)
         except ValueError:
             return lit
         if not isinstance(value, str):
@@ -573,7 +602,7 @@ def _json_strings(text: str, depth: int) -> str:
             out.encode("utf-8")
         except UnicodeEncodeError:
             out = json.dumps(red)
-        return out
+        return out[:-1] + partial if cut else out
 
     return _JSON_STRING.sub(sub, text)
 

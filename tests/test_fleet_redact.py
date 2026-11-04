@@ -459,3 +459,39 @@ def test_a_later_data_object_in_the_other_quoting_is_still_redacted():
         text = ('{"out": "{\\"data\\": {\\"count\\": ' + v + '}}", "kind": "Secret", '
                 '"data": {"pw": "c2VjcmV0MTIz"}}')
         assert "c2VjcmV0MTIz" not in redact_preview(text), v
+
+
+# A tool that caps its output (web_fetch's maxChars, a log tail) can cut a JSON document
+# just before a value's closing quote. The literal is then unterminated, and was left to
+# the line rules as escaped text: 16 of the 89 secrets went out whole (MindStone #290
+# round 5). Each shape is cut right after the value, and after each part of an escape.
+def _cut_after_value(c: dict, wrap) -> str:
+    doc = wrap(c["input"])
+    lit = json.dumps(c["input"])
+    return doc[: doc.index(lit) + len(lit) - 1]
+
+
+@pytest.mark.parametrize("shape", ["json value", "json pretty"])
+@pytest.mark.parametrize("case", FIXTURES["secret"], ids=lambda c: c["name"])
+def test_a_json_value_cut_before_its_closing_quote_is_redacted(case, shape):
+    cut = _cut_after_value(case, JSON_SHAPES[shape])
+    assert not cut.endswith('"')
+    out = redact_preview(cut)
+    assert json.dumps(case["leak"])[1:-1] not in out and case["leak"] not in out
+
+
+@pytest.mark.parametrize("case", FIXTURES["safe"], ids=lambda c: c["name"])
+def test_ordinary_output_cut_before_its_closing_quote_survives(case):
+    cut = _cut_after_value(case, JSON_SHAPES["json value"])
+    assert redact_preview(cut) == cut
+
+
+@pytest.mark.parametrize("tail", ["\\", "\\u", "\\u0", "\\u00", "\\u002"])
+def test_a_literal_cut_inside_an_escape_is_still_decoded(tail):
+    """Cut after the backslash of an escape, or inside \\uXXXX: the partial escape is
+    set aside, the rest decoded and redacted, and the partial escape kept as it was."""
+    v = "db.local:5432:appdb:app:PgP4ssw0rd!\n"
+    cut = json.dumps({"k": v})[:-2] + tail  # drop the closing quote and brace
+    out = redact_preview(cut)
+    assert "PgP4ssw0rd" not in out
+    assert out.endswith(tail)

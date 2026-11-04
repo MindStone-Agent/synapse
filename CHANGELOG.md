@@ -20,6 +20,12 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
   an API answer, NDJSON). `redact_preview` now redacts each JSON string literal as text of its own,
   nested up to 4 deep, and re-encodes it. The shared fixtures gain `secret_in_json` (356) and
   `safe_in_json` (92); the MS4CC reporter and the gateway reporter re-vendor this file and run them.
+- **Fleet redaction: a JSON value cut before its closing quote** (MindStone #290 round 5). A tool
+  that caps its output (`web_fetch`'s `maxChars`) can end the text inside a JSON string, and an
+  unterminated literal was left to the line rules as escaped text: cut just before the closing
+  quote, 16 of the 89 shared secrets went out whole. Such a literal is now decoded as far as it
+  goes (an escape the cut split is set aside and kept as it was), redacted, and put back without
+  its quote.
 
 ### Added
 - **Scrollback: older channel history loads on demand** (#15, #21). The API gains
