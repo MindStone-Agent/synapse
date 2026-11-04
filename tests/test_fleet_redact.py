@@ -585,3 +585,15 @@ def test_decoding_a_cut_string_never_shows_what_the_escaped_text_hid():
     documents leaked what the previous release hid)."""
     text = '"x": "{\'Cookie\': \'sid=AbC123\\"xyz987\'}\n app:'
     assert "xyz987" not in redact_preview(text)
+
+
+def test_a_short_secret_the_escaped_pass_hid_stays_hidden():
+    """Any token, however short: one is lost only when the escaped pass left no copy of it,
+    so redacting it everywhere hides nothing that pass showed."""
+    assert "xyz" not in redact_preview('"x": "{\'Cookie\': \'sid=AbC123\\"xyz\'}\n app:')
+
+
+def test_an_escaped_quote_that_opens_no_string_changes_nothing():
+    """Decoded as a cut string, \\"passwd: | gained a marker the line rules never give it."""
+    text = "kind\n  .h\\\\t\\\"passwd: |\n{'Cookie': '"
+    assert redact_preview(text) == text

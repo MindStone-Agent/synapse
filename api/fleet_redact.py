@@ -578,14 +578,14 @@ _TOKEN = re.compile(r"[A-Za-z0-9+/=_\-.~!#%]+")
 
 
 def _never_less(original: str, before: str, after: str) -> str:
-    """after, with every token of original that before removed and after kept redacted:
-    a token is a run of characters a secret is made of, and only one a found secret could be
-    (_propagatable) counts."""
+    """after, with every token of original that before removed and after kept redacted. A
+    token is a run of the characters a secret is made of; one is lost only when before has
+    no copy of it left, so redacting it everywhere hides nothing before showed."""
     kept = set(_TOKEN.findall(after))
     if not kept:
         return after
     lost = {t for t in set(_TOKEN.findall(original)) - set(_TOKEN.findall(before))
-            if t in kept and _propagatable(t)}
+            if t in kept}
     if not lost:
         return after
     return _MARKER_OR_TOKEN.sub(lambda m: _R if m.group(0) in lost else m.group(0), after)
