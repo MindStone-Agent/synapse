@@ -573,3 +573,30 @@ def test_a_folded_block_before_the_cut_line_never_moves_the_cut_later():
     cut = key + json.dumps({"k": '{"command": "export password=\\"correct.horse.battery.staple\\""}'})[:-2] + "\nfooter line\n"
     out = redact_preview(cut)
     assert "horse.battery" not in out and "QUJDREVG" not in out
+
+
+def test_the_rules_see_the_whole_text_before_the_cut():
+    """A Secret's kind can come after the cut line: the rules run on the whole text first, so
+    its data before the cut is redacted (cut first, the text before it would go out as it is)."""
+    text = "apiVersion: v1\ndata:\n  app: c2VjcmV0dmFsdWU=\nnote: \"cut here\nkind: Secret\n"
+    out = redact_preview(text)
+    assert "c2VjcmV0dmFsdWU" not in out and out.endswith(CUT)
+
+
+_MANGLED = json.dumps({"k": '{"command": "export password=\\"correct.horse.battery.staple\\""}'})[:-2]
+_KEY = "-----BEGIN RSA PRIVATE KEY-----\n" + "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZn\n" * 6 + "-----END RSA PRIVATE KEY-----\n"
+
+
+def test_a_folded_block_and_lines_after_the_cut_never_move_it_later():
+    """Lines folded before the cut line and lines after it: counted from the start, the cut
+    line would land on a footer line in the output; counted from the end, it is right."""
+    footer = "".join(f"footer line {k}\n" for k in range(10))
+    out = redact_preview(_KEY + "kept line\n" + _MANGLED + "\n" + footer)
+    assert "horse.battery" not in out and "kept line" in out
+
+
+def test_a_later_open_string_never_moves_the_cut_past_the_texts_own():
+    """The rules closed the cut string (they ate its escapes); a stray quote further on opens
+    another. The cut is at the text's open line, not at the later one."""
+    out = redact_preview(_MANGLED + '\nthe board is 5" wide\n')
+    assert "horse.battery" not in out

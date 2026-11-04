@@ -553,23 +553,6 @@ def _cut_open_string(text: str, original: str | None = None) -> str:
         if at is None or text.count("\n", 0, at) > k:
             at = line_start
     return text if at is None else text[:at] + CUT
-    start = 0
-    while start < len(text):
-        end = text.find("\n", start)
-        end = len(text) if end < 0 else end
-        opened, i = -1, start
-        while i < end:
-            c = text[i]
-            if c == "\\":
-                i += 2
-                continue
-            if c == '"':
-                opened = i if opened < 0 else -1
-            i += 1
-        if opened >= 0:
-            return text[:opened] + CUT
-        start = end + 1
-    return text
 
 
 def _redact_core(text: str) -> str:
