@@ -617,3 +617,36 @@ def test_a_cut_string_inside_a_closed_one_is_left_to_the_first_pass():
     there read worse to the rules than its escaped text (review of the cut fix, round 3)."""
     text = json.dumps({"out": '"x": "{\'Cookie\': \'sid=AbC123\\"xyz987\'}\n app:'})
     assert "xyz987" not in redact_preview(text)
+
+
+_GHP = "ghp_" + "a1B2c3D4e5" * 3 + "abcdef"
+
+
+@pytest.mark.parametrize("sep", ["\\\\", "\\\\/", "/", ".", "~"])
+def test_a_piece_of_a_token_the_decoded_pass_split_stays_hidden(sep):
+    """main hides the whole value; the decoded pass redacts the token before the separator
+    and keeps xyz987, a token original never had whole (review of the cut fix, round 4)."""
+    text = '"x": "{\'Cookie\': \'a\\u0022' + _GHP + sep + 'xyz987\'}\n app:'
+    assert "xyz987" not in redact_preview(text)
+
+
+def test_a_piece_before_a_split_token_stays_hidden():
+    text = '"x": "{\'Cookie\': \'a\\u0022xyz987\\\\' + _GHP + '\'}\n app:'
+    assert "xyz987" not in redact_preview(text)
+
+
+@pytest.mark.parametrize("text, secret", [
+    ('{"o": "\\"x\\": \\"{\'Cookie\': \'sid=AbC123\\\\u0022xyz987\'', "xyz987"),
+    ('{"o": "{\\"stdout\\": \\"PASS=xyz\\\\rPMAK-0123456789abcdef01234567-0', "PMAK-0123456789abcdef01234567-0"),
+], ids=["u0022 a level down", "carriage return a level down"])
+def test_the_guard_reads_escapes_a_level_down(text, secret):
+    """The guard reads escapes to JSON_NEST_MAX levels: one level down, \\\\u0022 and \\\\r are
+    re-spelt by the decoded pass too (review of the cut fix, round 4)."""
+    assert secret not in redact_preview(text)
+
+
+def test_a_piece_of_a_token_the_decoded_pass_cut_at_a_dot_stays_hidden():
+    """main hides the whole clientSecret; the decoded pass redacted only the part after the
+    dot, and the first part is a token the original never had whole (round 4)."""
+    text = '{"clientSecret": "Zz9Yy8Xx7Ww6.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'
+    assert "Zz9Yy8Xx7Ww6" not in redact_preview(text)

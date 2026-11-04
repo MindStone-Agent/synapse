@@ -585,8 +585,10 @@ _ESC_CHAR = {"n": "\n", "r": "\n", "t": "\t", "b": "\b", "f": "\f"}
 
 
 def _unescape(s: str) -> str:
-    """s with its JSON escapes read, JSON_NEST_MAX levels deep: the guard compares what the
-    texts say, not how they spell it (\\u0022 and \\" are one quote; \\r and \\n one line end)."""
+    """s with every backslash escape read, JSON or not, JSON_NEST_MAX levels deep: the guard
+    compares what the texts say, not how they spell it (\\u0022 and \\" are one quote; \\r
+    and \\n one line end). Reading \\\\ joins the tokens either side of it; _never_less
+    counts the pieces that leaves."""
     for _ in range(JSON_NEST_MAX):
         t = _ESC.sub(lambda m: chr(int(m.group(1), 16)) if m.group(1)
                      else _ESC_CHAR.get(m.group(2), m.group(2)), s)
@@ -604,9 +606,16 @@ def _never_less(original: str, before: str, after: str) -> str:
     """after, with every token of original that before removed and after kept redacted. A
     token is a run of the characters a secret is made of, compared with escapes read (the
     decoded pass re-encodes: \\u0022 comes back \\", \\r comes back \\n); one is lost only
-    when before has no copy of it left, so redacting it everywhere hides nothing before showed."""
-    kept = set(_TOKEN.findall(_unescape(after)))
-    lost = (set(_TOKEN.findall(_unescape(original))) - set(_TOKEN.findall(_unescape(before)))) & kept
+    when before has no copy of it left, so redacting it everywhere hides nothing before showed.
+    A token of after that neither original nor before has whole is a piece of one after
+    redacted only in part (reading escapes joins a\\\\b into one token); it is lost too."""
+    kept = set(_TOKEN.findall(_unescape(_MARKER.sub(" ", after))))
+    had = set(_TOKEN.findall(_unescape(original)))
+    shown = set(_TOKEN.findall(_unescape(before)))
+    # Lost: a token of original before has no copy of, or a piece of one: a token after has
+    # that neither text has whole is what is left of one after redacted only in part
+    # ([R]/xyz, [R]\\xyz with \\ read), and before may have hidden all of it.
+    lost = ((had - shown) & kept) | (kept - had - shown)
     if not lost:
         return after
 
