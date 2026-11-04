@@ -505,6 +505,14 @@ CUT = "[REDACTED-CUT]"
 
 
 def _open_string_at(text: str) -> int | None:
+    """The earlier of two readings: by quote parity, and by structure (a quote opens a string
+    only at a line's start or after one of {[,: ). A stray quote earlier on the line (5" of
+    output: {"k": "...) evens the parity, and structure still sees the open value."""
+    a, b = _open_parity(text, False), _open_parity(text, True)
+    return b if a is None else a if b is None else min(a, b)
+
+
+def _open_parity(text: str, structural: bool) -> int | None:
     """Where the first JSON string still open at the end of its line opens, or None. A quote
     after an odd run of backslashes is escaped and opens nothing."""
     if '"' not in text:
@@ -520,12 +528,35 @@ def _open_string_at(text: str) -> int | None:
                 i += 2
                 continue
             if c == '"':
-                opened = i if opened < 0 else -1
+                if opened >= 0:
+                    opened = -1
+                elif not structural:
+                    opened = i
+                else:
+                    j = i - 1
+                    while j >= start and text[j] in " \t":
+                        j -= 1
+                    if j < start or text[j] in "{[,:":
+                        opened = i
             i += 1
         if opened >= 0:
             return opened
         start = end + 1
     return None
+
+
+def _quotes(text: str, start: int) -> int:
+    """Unescaped quotes on the line that starts at start."""
+    end = text.find("\n", start)
+    end = len(text) if end < 0 else end
+    n, i = 0, start
+    while i < end:
+        if text[i] == "\\":
+            i += 2
+            continue
+        n += text[i] == '"'
+        i += 1
+    return n
 
 
 def _cut_open_string(text: str, original: str | None = None) -> str:
@@ -538,10 +569,12 @@ def _cut_open_string(text: str, original: str | None = None) -> str:
     long) opens a string too: what follows it on the board is lost, which a preview can afford.
 
     A rule can eat the escapes before a value (password=\\\" became password=[REDACTED]"),
-    leaving a raw quote that closes the string in the output though it was open in original.
-    So original's open string is found too, its line mapped into text (counted from either end,
-    the earlier: a rule can fold lines), and if text has no open string by that line, the cut
-    starts at the line's start."""
+    leaving a raw quote that closes the string in the output though it was open in original,
+    or, with two such values on the line, reopens it past what it should have cut. So
+    original's open string is found too and its line mapped into text (counted from either end,
+    the earlier: a rule can fold lines). The cut starts at that line's start if text has no open
+    string by then, or has one on that line but a different count of quotes there than
+    original's (a rule changed them)."""
     at = _open_string_at(text)
     o = _open_string_at(original) if original is not None else None
     if o is not None:
@@ -550,7 +583,8 @@ def _cut_open_string(text: str, original: str | None = None) -> str:
         line_start = 0
         for _ in range(k):
             line_start = text.find("\n", line_start) + 1
-        if at is None or text.count("\n", 0, at) > k:
+        al = None if at is None else text.count("\n", 0, at)
+        if al is None or al > k or (al == k and _quotes(text, line_start) != _quotes(original, original.rfind("\n", 0, o) + 1)):
             at = line_start
     return text if at is None else text[:at] + CUT
 

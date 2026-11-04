@@ -600,3 +600,19 @@ def test_a_later_open_string_never_moves_the_cut_past_the_texts_own():
     another. The cut is at the text's open line, not at the later one."""
     out = redact_preview(_MANGLED + '\nthe board is 5" wide\n')
     assert "horse.battery" not in out
+
+
+@pytest.mark.parametrize("tail", ['\\nDB_PASSWORD=\\"abc\\"\\nAPI_TOKEN=\\"def\\"', '\\nDB_PASSWORD=\\"abc\\"'],
+                         ids=["two eaten escapes", "one"])
+def test_eaten_escapes_on_the_cut_line_never_move_the_cut_past_a_secret(tail):
+    """A rule eats the \\ of \\" before a value and leaves a raw quote; two of them on the line
+    close the string and reopen it past the secret (the fallback's review: 15 of the 16 round-5
+    fixtures leaked again behind a .env-style tail)."""
+    cut = '{"env": "gcloud auth print-access-token\\nya29.a0AfB_byC1d2E3f4G5h6I7j8K9l0MnOpQrStUv' + tail
+    assert "ya29.a0AfB" not in redact_preview(cut)
+
+
+def test_a_stray_quote_before_the_open_string_on_its_line_never_hides_it():
+    """5" evens the quote count: by structure, the value's quote after : still opens."""
+    cut = 'Pasted 5" of output: {"k": "gcloud auth print-access-token\\nya29.a0AfB_byC1d2E3f4G5h6I7j8K9l0MnOpQrStUv'
+    assert "ya29.a0AfB" not in redact_preview(cut)

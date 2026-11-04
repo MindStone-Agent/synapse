@@ -20,10 +20,13 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
   shared secrets went out whole. After the rules have run on the whole text, everything from the
   opening quote of the first JSON string still open at the end of its line to the end becomes one
   `[REDACTED-CUT]`. It only removes what the rules let through, so nothing they hid can show. A
-  quote after an odd run of backslashes opens nothing. Where a rule ate the escapes before a value
-  and so closed the string in its output, the text's open line is found and cut from its start.
-  A stray quote in prose (`5" long`) opens a string too, and the rest of that output is lost to
-  the preview. Decoding the cut string instead was tried over five review rounds and kept finding
+  quote after an odd run of backslashes opens nothing. A rule can eat the escapes before a value
+  and so close or reopen the string in its output: the text's own open line is found as well.
+  The open string is the earlier of two readings, by quote parity and by structure (a quote
+  opens a string only at a line's start or after `{[,:`), so a stray quote before it on its line
+  doesn't hide it, and where a rule changed the quotes on the open line the cut starts at that
+  line's start. A stray quote in prose (`5" long`) with no closing one opens a string too, and
+  the rest of that output is lost to the preview. Decoding the cut string instead was tried over five review rounds and kept finding
   regressions; it is a follow-up on #37.
 - **Fleet redaction: secrets inside JSON string values** (#31). JSON escaping turns a value's
   newlines into `\n`, so the line-anchored rules never saw its lines: 16 of the 89 shared fixtures
