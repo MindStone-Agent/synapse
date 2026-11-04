@@ -88,20 +88,33 @@ def test_ordinary_output_inside_json_survives(case):
     assert redact_preview(case["input"]) == case["input"]
 
 
-def test_json_strings_nested_past_the_bound_fall_back_to_the_rules():
-    """JSON_NEST_MAX levels of JSON-in-a-string are decoded; deeper text is left to the
-    line rules as it stands, so cost stays bounded. A secret one level under the bound is
-    redacted; a plain key=value deeper still is, by the rules that see it escaped."""
-    from api.fleet_redact import JSON_NEST_MAX
+def test_json_strings_are_decoded_to_the_bound_and_no_further():
+    """Each level of JSON-in-a-string doubles the escaping; a pgpass line is only seen by its
+    line rule once fully decoded. Levels 1 to JSON_NEST_MAX are decoded; at the bound the
+    pass leaves the text to the rules as it stands, so its cost stays bounded."""
+    from api.fleet_redact import JSON_NEST_MAX, _json_strings
 
-    v = "password: correct horse battery staple"
+    v = "db.local:5432:appdb:app:PgP4ssw0rd!\n"
+    assert "PgP4ssw0rd" in redact_preview(json.dumps({"k": v}).replace('"', "'"))  # needs decoding
     for _ in range(JSON_NEST_MAX):
         v = json.dumps({"k": v})
-    assert "correct horse" not in redact_preview(v)
-    deep = "export PASSWORD=Hunter2CorrectHorse"
-    for _ in range(JSON_NEST_MAX + 3):
-        deep = json.dumps({"k": deep})
-    assert "Hunter2CorrectHorse" not in redact_preview(deep)
+        assert "PgP4ssw0rd" not in redact_preview(v)
+    assert _json_strings(v, JSON_NEST_MAX) == v
+
+
+def test_an_unchanged_json_value_keeps_its_escapes():
+    """Only a value the rules changed is re-encoded; the rest stays byte for byte."""
+    text = '{"k": "caf\\u00e9 au lait, \\/ path \\t tab"}'
+    assert redact_preview(text) == text
+
+
+@pytest.mark.parametrize("case", [c for c in FIXTURES["secret"] if "\n" in c["input"]],
+                         ids=lambda c: c["name"])
+def test_windows_line_endings_inside_a_json_value(case):
+    """A decoded value's \\r\\n is normalised too, or `$` misses before the \\r."""
+    text = json.dumps({"k": case["input"].replace("\n", "\r\n")})
+    out = redact_preview(text)
+    assert case["leak"] not in out and json.dumps(case["leak"])[1:-1] not in out
 
 
 def test_many_json_strings_stay_fast():
