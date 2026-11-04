@@ -533,7 +533,10 @@ _PARTIAL_U = re.compile(r"\\u[0-9a-fA-F]{0,3}\Z")
 
 
 def _backslashes_before(s: str, i: int) -> int:
-    return i - len(s[:i].rstrip("\\"))
+    j = i  # walk back, no slice: called per cut literal on the whole text, s[:i] made it O(n^2)
+    while j > 0 and s[j - 1] == "\\":
+        j -= 1
+    return i - j
 
 
 def _cut_literal(lit: str) -> tuple[str, str] | None:
@@ -577,21 +580,43 @@ def _note_removed(before: str, after: str) -> None:
 _TOKEN = re.compile(r"[A-Za-z0-9+/=_\-.~!#%]+")
 
 
+_ESC = re.compile(r"\\(?:u([0-9a-fA-F]{4})|(.))", re.S)
+_ESC_CHAR = {"n": "\n", "r": "\n", "t": "\t", "b": "\b", "f": "\f"}
+
+
+def _unescape(s: str) -> str:
+    """s with its JSON escapes read, JSON_NEST_MAX levels deep: the guard compares what the
+    texts say, not how they spell it (\\u0022 and \\" are one quote; \\r and \\n one line end)."""
+    for _ in range(JSON_NEST_MAX):
+        t = _ESC.sub(lambda m: chr(int(m.group(1), 16)) if m.group(1)
+                     else _ESC_CHAR.get(m.group(2), m.group(2)), s)
+        if t == s:
+            break
+        s = t
+    return s
+
+
+# A marker, or a run of token characters and escapes: the unit the guard replaces.
+_MARKER_OR_RUN = re.compile(r"\[REDACTED[A-Z-]{0,40}\]|(?:[A-Za-z0-9+/=_\-.~!#%]|\\(?:u[0-9a-fA-F]{4}|[^\n]))+")
+
+
 def _never_less(original: str, before: str, after: str) -> str:
     """after, with every token of original that before removed and after kept redacted. A
-    token is a run of the characters a secret is made of; one is lost only when before has
-    no copy of it left, so redacting it everywhere hides nothing before showed."""
-    kept = set(_TOKEN.findall(after))
-    if not kept:
-        return after
-    lost = {t for t in set(_TOKEN.findall(original)) - set(_TOKEN.findall(before))
-            if t in kept}
+    token is a run of the characters a secret is made of, compared with escapes read (the
+    decoded pass re-encodes: \\u0022 comes back \\", \\r comes back \\n); one is lost only
+    when before has no copy of it left, so redacting it everywhere hides nothing before showed."""
+    kept = set(_TOKEN.findall(_unescape(after)))
+    lost = (set(_TOKEN.findall(_unescape(original))) - set(_TOKEN.findall(_unescape(before)))) & kept
     if not lost:
         return after
-    return _MARKER_OR_TOKEN.sub(lambda m: _R if m.group(0) in lost else m.group(0), after)
 
+    def sub(m: re.Match[str]) -> str:
+        run = m.group(0)
+        if _MARKER.fullmatch(run):
+            return run
+        return _R if lost & set(_TOKEN.findall(_unescape(run))) else run
 
-_MARKER_OR_TOKEN = re.compile(r"\[REDACTED[A-Z-]{0,40}\]|[A-Za-z0-9+/=_\-.~!#%]+")
+    return _MARKER_OR_RUN.sub(sub, after)
 
 
 def _json_strings(text: str, depth: int, cut: bool = True) -> str:
@@ -602,9 +627,11 @@ def _json_strings(text: str, depth: int, cut: bool = True) -> str:
     leaked from inside a JSON value: Plumb, MindStone #290 round 3). Each
     literal that decodes to a string is redacted as text of its own (its own
     JSON strings first, to JSON_NEST_MAX deep) and put back, re-encoded, only
-    if that changed it. A literal the text was cut inside (no closing quote) is
-    decoded as far as it goes and put back without one. Past the depth, or on a
-    literal that doesn't decode, the text is left to the rules as it stands. A stray quote earlier on a line (5" long)
+    if that changed it. With cut on, a literal with no closing quote on its line
+    (the text was cut inside it, or a stray quote opened it) is decoded as far as it
+    goes and put back without one, unless it opens on an escaped quote; with cut off
+    it is left as it stands. Past the depth, or on a literal that doesn't decode, the
+    text is left to the rules as it stands. A stray quote earlier on a line (5" long)
     pairs with the next one, so the value after it is left to the rules too."""
     if depth >= JSON_NEST_MAX or '"' not in text:
         return text

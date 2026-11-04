@@ -597,3 +597,23 @@ def test_an_escaped_quote_that_opens_no_string_changes_nothing():
     """Decoded as a cut string, \\"passwd: | gained a marker the line rules never give it."""
     text = "kind\n  .h\\\\t\\\"passwd: |\n{'Cookie': '"
     assert redact_preview(text) == text
+
+
+@pytest.mark.parametrize("text, secret", [
+    ('"x": "{\'Cookie\': \'sid=AbC123\\u0022xyz987\'}\n app:', "xyz987"),  # " comes back \"
+    ('{"stdout": "PASS=xyz\\rPMAK-0123456789abcdef01234567-0', "PMAK-0123456789abcdef01234567-0"),  # \r comes back \n
+    ('log: "PASS=xyz\\rPMAK-0123456789abcdef01234567-0', "PMAK-0123456789abcdef01234567-0"),  # a stray quote
+    ('{"stdout": "MY_SECRET_TOKEN=zz9\\u000aHunter2Hunter2', "Hunter2Hunter2"),
+], ids=["u0022", "carriage return", "stray quote", "u000a"])
+def test_the_guard_reads_a_token_however_the_text_spells_it(text, secret):
+    """The previous release hides each of these. The decoded pass re-encodes the escape before
+    the secret, so its token is spelt differently from the original's; the guard compares
+    tokens with their escapes read (review of the cut fix, round 3)."""
+    assert secret not in redact_preview(text)
+
+
+def test_a_cut_string_inside_a_closed_one_is_left_to_the_first_pass():
+    """The first pass decodes no cut string at any depth: inside a closed literal, one decoded
+    there read worse to the rules than its escaped text (review of the cut fix, round 3)."""
+    text = json.dumps({"out": '"x": "{\'Cookie\': \'sid=AbC123\\"xyz987\'}\n app:'})
+    assert "xyz987" not in redact_preview(text)
