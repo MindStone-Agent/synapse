@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
+import re
 import time
 from pathlib import Path
 
@@ -459,3 +461,115 @@ def test_a_later_data_object_in_the_other_quoting_is_still_redacted():
         text = ('{"out": "{\\"data\\": {\\"count\\": ' + v + '}}", "kind": "Secret", '
                 '"data": {"pw": "c2VjcmV0MTIz"}}')
         assert "c2VjcmV0MTIz" not in redact_preview(text), v
+
+
+# A tool that caps its output (web_fetch's maxChars) can end the text inside a JSON string. An
+# unterminated literal reads to the rules as escaped text: cut just before its closing quote,
+# 16 of the 89 shared secrets went out whole (MindStone #290 round 5). Everything from the
+# opening quote of the first string still open at the end of its line goes, as one marker,
+# after the rules have run on the whole text, so it only ever removes what they let through.
+from api.fleet_redact import CUT, _cut_open_string  # noqa: E402
+
+CUT_SHAPES = {
+    "compact": (lambda v: json.dumps({"k": v}), 1),
+    "pretty": (lambda v: json.dumps({"c": {"k": v}}, indent=2), 1),
+    "nest2": (lambda v: json.dumps({"out": json.dumps({"k": v})}), 2),
+}
+
+
+@pytest.mark.parametrize("shape", list(CUT_SHAPES))
+@pytest.mark.parametrize("case", FIXTURES["secret"], ids=lambda c: c["name"])
+def test_a_json_value_cut_before_its_closing_quote_is_redacted(case, shape):
+    wrap, levels = CUT_SHAPES[shape]
+    x = wrap("X")
+    cut = wrap(case["input"])[: -(len(x) - x.rindex("X") - 1)]  # through the value, no quotes after
+    out = redact_preview(cut)
+    escaped = case["leak"]
+    for _ in range(levels):
+        escaped = json.dumps(escaped)[1:-1]
+    assert escaped not in out and case["leak"] not in out
+    assert out.endswith(CUT)
+
+
+def test_a_cut_string_goes_with_what_follows_it():
+    """web_fetch writes its footer after the cut: the string is the first one open at the end
+    of its line, and everything from its quote goes."""
+    out = redact_preview('{"clientSecret": "Xk9#p!Qz7w\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="a1">>>\n')
+    assert out == '{"clientSecret": ' + CUT
+
+
+@pytest.mark.parametrize("text", [
+    'say \\"hi\nthere',              # an escaped quote opens nothing
+    'a "b" c\nd "e\\"f" g',          # closed strings, one with an escaped quote inside
+    'path C:\\\\"x" ok',             # an even run of backslashes: the quote is real, and closed
+    "no quotes at all",
+])
+def test_text_with_no_open_string_is_not_cut(text):
+    assert _cut_open_string(text) == text
+
+
+@pytest.mark.parametrize("text,at", [
+    ('ok\nsize 5" long and more\nnext', len("ok\nsize 5")),   # a stray quote opens one too
+    ('a \\\\"open', len("a \\\\")),                          # \\ then a real quote
+    ('"a" "b" "c\nd', len('"a" "b" ')),
+])
+def test_the_first_open_string_is_cut_from_its_quote(text, at):
+    assert _cut_open_string(text) == text[:at] + CUT
+
+
+def test_the_cut_only_removes_what_the_rules_let_through():
+    """The output is the rules' own output, or a prefix of it and one marker."""
+    rng = random.Random(7)
+    lines = [ln for c in FIXTURES["secret"] + FIXTURES["safe"] for ln in c["input"].split("\n") if ln]
+    junk = ['"', '\\', '\\\\', '\\"', '"x": "', '{"clientSecret": "', "\n"]
+    for _ in range(3000):
+        parts = []
+        for _ in range(rng.randint(1, 4)):
+            ln = rng.choice(lines)
+            q = rng.randint(0, len(ln))
+            parts.append(ln[:q] + rng.choice(junk) + ln[q:] if rng.random() < 0.5 else ln[:q])
+        text = "\n".join(parts)
+        out = redact_preview(text)
+        import api.fleet_redact as fr
+        keep = fr._cut_open_string
+        fr._cut_open_string = lambda t, original=None: t
+        try:
+            whole = fr.redact_preview(text)
+        finally:
+            fr._cut_open_string = keep
+        assert out == whole or (out.endswith(CUT) and whole.startswith(out[: -len(CUT)])), text
+
+
+@pytest.mark.parametrize("text, secret", [
+    ('PASS=Xk9\\/Lm4Rt8Qw\n{"out": "echo Xk9\\/Lm4Rt8Qw\\nCookie: sid=Hunter22 tail', "Lm4Rt8Qw"),
+    ('MY_TOKEN=Zq7Wx3Vb9\n{"out": "echo Zq7Wx3Vb9\\u0041 and more\\nCookie: sid=Hunter22 tail', "Zq7Wx3Vb9"),
+], ids=["escaped slash", "u0041 after"])
+def test_a_secret_hidden_before_the_cut_stays_hidden(text, secret):
+    """Where a decode-and-compare design leaked (its review, round 5): here the rules' output
+    is kept as it is up to the cut."""
+    assert secret not in redact_preview(text).replace("\\/", "/")
+
+
+@pytest.mark.parametrize("line", ['"' + "a" * 65536, ('"x' + "\\" * 2) * 16384, "\\" * 65536 + '"'])
+def test_the_cut_scan_is_linear(line):
+    started = time.time()
+    _cut_open_string(line * 4)
+    assert time.time() - started < 0.5
+
+
+def test_a_string_the_rules_closed_by_eating_its_escapes_is_still_cut():
+    """The export rule takes \\\\\\ before a value as part of it and leaves a raw quote: the
+    string looks closed in the rules' output, though it was open in the text. The text's open
+    line is found and cut from its start."""
+    cut = json.dumps({"k": '{"command": "export password=\\"correct.horse.battery.staple\\""}'})[:-2]
+    out = redact_preview(cut)
+    assert "horse.battery" not in out and out.endswith(CUT)
+
+
+def test_a_folded_block_before_the_cut_line_never_moves_the_cut_later():
+    """A key block folds many lines into one marker: the cut line, counted from the start of
+    the text, would land past it in the output. Counted from either end, the earlier."""
+    key = "-----BEGIN RSA PRIVATE KEY-----\n" + "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZn\n" * 6 + "-----END RSA PRIVATE KEY-----\n"
+    cut = key + json.dumps({"k": '{"command": "export password=\\"correct.horse.battery.staple\\""}'})[:-2] + "\nfooter line\n"
+    out = redact_preview(cut)
+    assert "horse.battery" not in out and "QUJDREVG" not in out
