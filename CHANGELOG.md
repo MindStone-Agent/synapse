@@ -14,6 +14,12 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
 ## [Unreleased]
 
 ### Fixed
+- **Fleet redaction fixtures: a Secret's value echoed after its block** (MS4CC live output, review
+  7). Two shared secret fixtures, a `kubectl -o json` and a `-o yaml` Secret followed by an echo of
+  its value. Redacted whole, the echo goes too, through propagation; on its own it doesn't (the
+  values were picked so that no shape rule takes them alone). A reporter that holds a Secret's
+  block back from the redactor loses that propagation, and these let its sweeps see it.
+  `secret_in_json` gains their four JSON shapes (364).
 - **Fleet redaction: a `"""` line no longer cuts the preview** (#41 review). The cut at an open
   JSON string fired on Python and TOML triple quotes: a `"""` line has an odd count of quotes, and
   such lines made 87 of the 246 false cuts in 3,000 real tool results. Valid JSON never holds three
