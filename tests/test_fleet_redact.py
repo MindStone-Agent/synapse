@@ -495,3 +495,18 @@ def test_a_literal_cut_inside_an_escape_is_still_decoded(tail):
     out = redact_preview(cut)
     assert "PgP4ssw0rd" not in out
     assert out.endswith(tail)
+
+
+@pytest.mark.parametrize("end", ['"', "\\", "\\\\", "\\u00", "\\\\u00"])
+def test_a_value_whose_end_only_looks_like_a_cut_escape_is_decoded_whole(end):
+    """A value can end in a quote, a backslash or text like \\u00: escaped, it ends in \\",
+    an even run of backslashes, or \\\\u00, none of which is a closing quote or a split escape.
+    Cut before its closing quote, it is decoded whole and goes back without a quote."""
+    v = "db.local:5432:appdb:app:PgP4ssw0rd!" + end
+    lit = json.dumps(v)
+    cut = json.dumps({"k": v})[:-2]
+    assert cut.endswith(lit[:-1])
+    out = redact_preview(cut)
+    assert "PgP4ssw0rd" not in out
+    assert not out.endswith('"') or end == '"' and out.endswith('\\"')
+    assert out.count('"') <= cut.count('"')
