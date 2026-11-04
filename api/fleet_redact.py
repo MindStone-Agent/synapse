@@ -511,9 +511,32 @@ def _redact_core(text: str) -> str:
     return _remnants(_key_tail(text))
 
 
-# A JSON string literal on one line: quotes, then plain characters or escapes.
-_JSON_STRING = re.compile(r'"(?:[^"\\\n]|\\.){6,65536}"')
+# A JSON string literal on one line: quotes, then plain characters or escapes. The second
+# branch takes an unterminated one to the end of its line, so the scan never restarts inside
+# it (tried from every quote, 64 KB of \\" took 8.3 s: Cairn's review of #40).
+_JSON_STRING = re.compile(r'"(?:[^"\\\n]|\\.){0,65536}"|"[^\n]*')
 JSON_NEST_MAX = 4
+
+
+_MARKER = re.compile(r"\[REDACTED[A-Z-]{0,40}\]")
+
+
+def _note_removed(before: str, after: str) -> None:
+    """Note what redaction took out of a decoded JSON value, piece by piece: inside its own
+    literal a value can lose its context (response="<hex>" is decoded on its own, and a hex
+    token alone is redacted by shape, which the scrubber doesn't record), and it is still a
+    known secret where it repeats bare."""
+    parts = _MARKER.split(after)
+    pos = 0
+    for i, part in enumerate(parts):
+        at = before.find(part, pos) if part else pos
+        if at < 0:
+            return  # can't align (a rule rewrote text it kept): note nothing more
+        if i:
+            _note(before[pos:at])
+        pos = at + len(part)
+    if len(parts) > 1 and pos < len(before):
+        _note(before[pos:])
 
 
 def _json_strings(text: str, depth: int) -> str:
@@ -525,12 +548,15 @@ def _json_strings(text: str, depth: int) -> str:
     literal that decodes to a string is redacted as text of its own (its own
     JSON strings first, to JSON_NEST_MAX deep) and put back, re-encoded, only
     if that changed it. Past the depth, or on a literal that doesn't decode,
-    the text is left to the rules as it stands."""
+    the text is left to the rules as it stands. A stray quote earlier on a line (5" long)
+    pairs with the next one, so the value after it is left to the rules too."""
     if depth >= JSON_NEST_MAX or '"' not in text:
         return text
 
     def sub(m: re.Match[str]) -> str:
         lit = m.group(0)
+        if len(lit) < 8 or not lit.endswith('"'):  # short, or unterminated
+            return lit
         try:
             value = json.loads(lit)
         except ValueError:
@@ -541,7 +567,13 @@ def _json_strings(text: str, depth: int) -> str:
         red = _redact_core(_json_strings(norm, depth + 1))
         if red == norm:
             return lit
-        return json.dumps(red, ensure_ascii=False)
+        _note_removed(norm, red)
+        out = json.dumps(red, ensure_ascii=False)
+        try:  # a lone surrogate (\\ud800) decodes raw: keep it escaped, or the text can't be UTF-8
+            out.encode("utf-8")
+        except UnicodeEncodeError:
+            out = json.dumps(red)
+        return out
 
     return _JSON_STRING.sub(sub, text)
 

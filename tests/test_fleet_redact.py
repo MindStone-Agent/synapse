@@ -117,6 +117,23 @@ def test_windows_line_endings_inside_a_json_value(case):
     assert case["leak"] not in out and json.dumps(case["leak"])[1:-1] not in out
 
 
+def test_an_unterminated_json_string_stays_linear():
+    """Cairn's review of #40: the literal pattern was tried from every quote, and a literal
+    with no closing quote scanned to the end of its line each time (64 KB of \\" took 8.3 s)."""
+    for text in ('"' + '\\"' * 32768, ('"' + "x" * 50) * 1300, '"' + "a" * 65000):
+        t = time.perf_counter()
+        redact_preview(text)
+        assert time.perf_counter() - t < 1.0, text[:20]
+
+
+def test_a_redacted_value_with_a_lone_surrogate_escape_stays_utf8():
+    """Cairn's review of #40: \\ud800 decoded, then re-encoded raw, made the text unencodable
+    (on the server: the database write, so the whole batch)."""
+    out = redact_preview('{"x": "\\ud800 AKIAIOSFODNN7EXAMPLE and more"}')
+    assert "AKIAIOSFODNN7EXAMPLE" not in out
+    out.encode("utf-8")
+
+
 def test_many_json_strings_stay_fast():
     text = json.dumps({f"k{i}": f"value number {i} with words" for i in range(5000)}, indent=2)
     t = time.perf_counter()
