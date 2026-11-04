@@ -34,6 +34,78 @@ def test_ordinary_output_survives(case):
     assert redact_preview(case["input"]) == case["input"]
 
 
+# Each fixture inside JSON, the way tools print it: a service account's private_key, a
+# ConfigMap holding a file, an API answer, a tool result wrapping JSON. JSON escaping turns
+# the value's newlines into \\n, so the line rules never saw its lines: 16 of the 89 leaked
+# from all four shapes (Plumb, MindStone #290 round 3). The shared fixtures carry the
+# shapes materialised (secret_in_json, safe_in_json), so every implementation runs the same
+# inputs; this generator is what they are checked against.
+JSON_SHAPES = {
+    "json value": lambda v: json.dumps({"k": v}),
+    "json pretty": lambda v: json.dumps({"config": {"k": v}}, indent=2) + "\n",
+    "ndjson": lambda v: json.dumps({"k": v}) + "\n" + json.dumps({"a": 1}) + "\n",
+    "json with a footer": lambda v: json.dumps({"k": v}, indent=2) + "\n\n(Command exited with code 1)\n",
+}
+
+
+def json_embedded(cases: list[dict], secret: bool) -> list[dict]:
+    out = []
+    for c in cases:
+        for shape, wrap in JSON_SHAPES.items():
+            case = {"name": f"{c['name']} / {shape}", "input": wrap(c["input"])}
+            if secret:  # as it appears in the JSON text, and as it would decode
+                case.update(leak=json.dumps(c["leak"])[1:-1], leak_plain=c["leak"])
+            out.append(case)
+    return out
+
+
+def test_the_json_shapes_in_the_shared_fixtures_are_current():
+    assert FIXTURES["secret_in_json"] == json_embedded(FIXTURES["secret"], secret=True)
+    assert FIXTURES["safe_in_json"] == json_embedded(FIXTURES["safe"], secret=False)
+    assert all(c["leak"] in c["input"] for c in FIXTURES["secret_in_json"])  # each can fail
+
+
+@pytest.mark.parametrize("case", FIXTURES["secret_in_json"], ids=lambda c: c["name"])
+def test_secret_shapes_inside_json_are_redacted(case):
+    out = redact_preview(case["input"])
+    assert case["leak"] not in out and case["leak_plain"] not in out
+
+
+def test_a_redacted_json_value_is_still_json():
+    """A redacted value goes back re-encoded, so a JSON document stays one."""
+    for c in FIXTURES["secret_in_json"]:
+        if c["name"].endswith("/ json value"):
+            json.loads(redact_preview(c["input"]))
+
+
+@pytest.mark.parametrize("case", FIXTURES["safe_in_json"], ids=lambda c: c["name"])
+def test_ordinary_output_inside_json_survives(case):
+    assert redact_preview(case["input"]) == case["input"]
+
+
+def test_json_strings_nested_past_the_bound_fall_back_to_the_rules():
+    """JSON_NEST_MAX levels of JSON-in-a-string are decoded; deeper text is left to the
+    line rules as it stands, so cost stays bounded. A secret one level under the bound is
+    redacted; a plain key=value deeper still is, by the rules that see it escaped."""
+    from api.fleet_redact import JSON_NEST_MAX
+
+    v = "password: correct horse battery staple"
+    for _ in range(JSON_NEST_MAX):
+        v = json.dumps({"k": v})
+    assert "correct horse" not in redact_preview(v)
+    deep = "export PASSWORD=Hunter2CorrectHorse"
+    for _ in range(JSON_NEST_MAX + 3):
+        deep = json.dumps({"k": deep})
+    assert "Hunter2CorrectHorse" not in redact_preview(deep)
+
+
+def test_many_json_strings_stay_fast():
+    text = json.dumps({f"k{i}": f"value number {i} with words" for i in range(5000)}, indent=2)
+    t = time.perf_counter()
+    assert redact_preview(text) == text
+    assert time.perf_counter() - t < 2.0
+
+
 ADVERSARIAL = [
     "eyJ" * 21000,
     "A" * 64000,

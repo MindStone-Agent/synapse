@@ -13,6 +13,14 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
 
 ## [Unreleased]
 
+### Fixed
+- **Fleet redaction: secrets inside JSON string values** (#31). JSON escaping turns a value's
+  newlines into `\n`, so the line-anchored rules never saw its lines: 16 of the 89 shared fixtures
+  leaked from inside a JSON value (a service account's `private_key`, a ConfigMap holding a file,
+  an API answer, NDJSON). `redact_preview` now redacts each JSON string literal as text of its own,
+  nested up to 4 deep, and re-encodes it. The shared fixtures gain `secret_in_json` (356) and
+  `safe_in_json` (92); the MS4CC reporter and the gateway reporter re-vendor this file and run them.
+
 ### Added
 - **Scrollback: older channel history loads on demand** (#15, #21). The API gains
   `GET /v1/messages?before=<cursor>`, returning messages strictly older than the cursor

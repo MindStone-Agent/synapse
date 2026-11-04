@@ -21,6 +21,7 @@ whole text, so a NAME = value split across a cut is still caught.
 from __future__ import annotations
 
 # ruff: noqa: E501  (the patterns read best on one line each)
+import json
 import re
 from contextvars import ContextVar
 
@@ -483,17 +484,13 @@ def redact_preview(text: str) -> str:
     """scrub() (bounded, above), then the extras. Irreversible; never raises
     on a str. Line endings are normalised first: a line-anchored rule's `$`
     doesn't match before a \r, so Windows (CRLF) text got past 9 of them
-    (Plumb, round 3)."""
+    (Plumb, round 3). JSON string values are redacted as text of their own
+    first (_json_strings)."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     found: set[str] = set()
     token = _SINK.set(found)
     try:
-        text = _scrub_bounded_noted(text)
-        for pattern, repl in EXTRA:
-            text = pattern.sub(_capturing(repl), text)
-        text = _B64_RUN.sub(_long_b64, text)
-        text = _k8s_secret_data(text)
-        text = _remnants(_key_tail(text))
+        text = _redact_core(_json_strings(text, 0))
         # Every value redacted above by its context (a key, a header, a
         # Secret, a key block) is a known secret where it repeats bare too
         # (echo $TOKEN, a second .env line), the same propagation the
@@ -501,6 +498,52 @@ def redact_preview(text: str) -> str:
         return _remnants(_propagate(text, found))
     finally:
         _SINK.reset(token)
+
+
+def _redact_core(text: str) -> str:
+    """Every rule but the final propagation, on normalised text; what it removes
+    is noted in the current sink."""
+    text = _scrub_bounded_noted(text)
+    for pattern, repl in EXTRA:
+        text = pattern.sub(_capturing(repl), text)
+    text = _B64_RUN.sub(_long_b64, text)
+    text = _k8s_secret_data(text)
+    return _remnants(_key_tail(text))
+
+
+# A JSON string literal on one line: quotes, then plain characters or escapes.
+_JSON_STRING = re.compile(r'"(?:[^"\\\n]|\\.){6,65536}"')
+JSON_NEST_MAX = 4
+
+
+def _json_strings(text: str, depth: int) -> str:
+    """Secrets inside JSON string values: a service account's private_key, a
+    ConfigMap holding a file, a tool result wrapping JSON, NDJSON logs. JSON
+    escaping turns a value's newlines into \\n and wraps it in quotes, so the
+    line-anchored rules never see its lines (16 of the 89 shared fixtures
+    leaked from inside a JSON value: Plumb, MindStone #290 round 3). Each
+    literal that decodes to a string is redacted as text of its own (its own
+    JSON strings first, to JSON_NEST_MAX deep) and put back, re-encoded, only
+    if that changed it. Past the depth, or on a literal that doesn't decode,
+    the text is left to the rules as it stands."""
+    if depth >= JSON_NEST_MAX or '"' not in text:
+        return text
+
+    def sub(m: re.Match[str]) -> str:
+        lit = m.group(0)
+        try:
+            value = json.loads(lit)
+        except ValueError:
+            return lit
+        if not isinstance(value, str):
+            return lit
+        norm = value.replace("\r\n", "\n").replace("\r", "\n")
+        red = _redact_core(_json_strings(norm, depth + 1))
+        if red == norm:
+            return lit
+        return json.dumps(red, ensure_ascii=False)
+
+    return _JSON_STRING.sub(sub, text)
 
 
 def _capturing(repl: str):  # type: ignore[no-untyped-def]
