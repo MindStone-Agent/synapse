@@ -37,7 +37,7 @@ def _note(value: str) -> None:
     sink = _SINK.get()
     if sink is None:
         return
-    value = value.replace(_CLOSE_MARK, "").strip(" \t\r\n\"'\\,;")
+    value = value.strip(" \t\r\n\"'\\,;")
     if "[REDACTED" in value or "\n" in value:
         return
     # The value, and the pieces a repeat is likely to carry on its own: the
@@ -243,6 +243,7 @@ def _chunks(text: str) -> list[str]:
 
 
 _WORD = re.compile(r"[A-Za-z0-9_]+")
+_MARKER_OR_WORD = re.compile(r"\[REDACTED[A-Z-]{0,40}\]|[A-Za-z0-9_]+")
 
 
 def _propagate(text: str, found: set[str]) -> str:
@@ -254,11 +255,14 @@ def _propagate(text: str, found: set[str]) -> str:
     vals = {v for v in found if _propagatable(v)}
     if not vals:
         return text
+    # A marker is matched first and kept, so a found word (PRIVATE, from a key's END line)
+    # never rewrites one.
     words = {v for v in vals if _WORD.fullmatch(v)}
     if words:
-        text = _WORD.sub(lambda m: _R if m.group(0) in words else m.group(0), text)
+        text = _MARKER_OR_WORD.sub(lambda m: _R if m.group(0) in words else m.group(0), text)
     for v in sorted(vals - words, key=len, reverse=True)[:_PROPAGATE_MAX]:
-        text = re.sub(r"(?<![A-Za-z0-9_])" + re.escape(v) + r"(?![A-Za-z0-9_])", _R, text)
+        text = re.sub(r"(\[REDACTED[A-Z-]{0,40}\])|(?<![A-Za-z0-9_])" + re.escape(v) + r"(?![A-Za-z0-9_])",
+                      lambda m: m.group(1) or _R, text)
     return text
 
 
@@ -490,7 +494,16 @@ def redact_preview(text: str) -> str:
     found: set[str] = set()
     token = _SINK.set(found)
     try:
-        text = _redact_core(_json_strings(text, 0))
+        whole = _json_strings(text, 0, cut=False)
+        cut = _json_strings(text, 0)
+        if cut == whole:  # no JSON string the text was cut inside
+            text = _redact_core(whole)
+        else:
+            # A cut string decoded can read worse to the rules than its escaped text did
+            # (review of the cut fix, round 2): both are redacted, and a token the first
+            # removed is removed from the second too, so this never shows what it hid.
+            before = _redact_core(whole)
+            text = _never_less(text, before, _redact_core(cut))
         # Every value redacted above by its context (a key, a header, a
         # Secret, a key block) is a known secret where it repeats bare too
         # (echo $TOKEN, a second .env line), the same propagation the
@@ -502,52 +515,13 @@ def redact_preview(text: str) -> str:
 
 def _redact_core(text: str) -> str:
     """Every rule but the final propagation, on normalised text; what it removes
-    is noted in the current sink. A line that ends inside a JSON string (the text
-    was cut there) is closed for the rules and opened again after them."""
-    closed = _close_cut_lines(text)
-    was_cut = closed is not text
-    text = _scrub_bounded_noted(closed)
+    is noted in the current sink."""
+    text = _scrub_bounded_noted(text)
     for pattern, repl in EXTRA:
         text = pattern.sub(_capturing(repl), text)
     text = _B64_RUN.sub(_long_b64, text)
     text = _k8s_secret_data(text)
-    text = _remnants(_key_tail(text))
-    if was_cut:
-        text = text.replace(_CLOSE, "").replace(_CLOSE_MARK, "")
-    return text
-
-
-# Closes a cut JSON string for the rules: the quote they look for after a value
-# ("clientSecret": "<value>"), then a mark that says it was added. A rule that takes
-# the value takes the quote too, or leaves it before the mark; either way both go.
-_CLOSE_MARK = "\ue000"
-_CLOSE = '"' + _CLOSE_MARK
-
-
-def _close_cut_lines(text: str) -> str:
-    """text with each line that ends inside a JSON string literal closed by _CLOSE
-    (before an escape the cut split). The rules want a value's closing quote:
-    {"clientSecret": "Xk9#p! cut there was left whole (review of this fix, round 1). Text
-    already holding the mark is left as it is."""
-    if '"' not in text or _CLOSE_MARK in text:
-        return text
-    lines = text.split("\n")
-    changed = False
-    for k, line in enumerate(lines):
-        if '"' not in line:
-            continue
-        last = None
-        for last in _JSON_STRING.finditer(line):
-            pass
-        if last is None or last.end() != len(line) or _backslashes_before(line, last.start()) % 2:
-            continue  # ends in a closed literal, or the "literal" opens on an escaped quote
-        cut = _cut_literal(last.group(0))
-        if cut is None:
-            continue
-        at = len(line) - len(cut[1])
-        lines[k] = line[:at] + _CLOSE + line[at:]
-        changed = True
-    return "\n".join(lines) if changed else text
+    return _remnants(_key_tail(text))
 
 
 # A JSON string literal on one line: quotes, then plain characters or escapes. The second
@@ -563,9 +537,8 @@ def _backslashes_before(s: str, i: int) -> int:
 
 
 def _cut_literal(lit: str) -> tuple[str, str] | None:
-    """None for a literal that ends with its closing quote. For one that doesn't (no closing
-    quote on its line: the text was cut inside it, or a stray quote opened it), what to decode,
-    closed with a quote, and the escape a cut split, if any:
+    """None for a literal that ends with its closing quote. For one that doesn't (the text was
+    cut inside it), what to decode, closed with a quote, and the escape the cut split, if any:
     a lone backslash, or \\u and up to three hex digits. A backslash is an escape's start only
     after an even run of them."""
     if len(lit) > 1 and lit.endswith('"') and _backslashes_before(lit, len(lit) - 1) % 2 == 0:
@@ -601,7 +574,27 @@ def _note_removed(before: str, after: str) -> None:
         _note(before[pos:])
 
 
-def _json_strings(text: str, depth: int) -> str:
+_TOKEN = re.compile(r"[A-Za-z0-9+/=_\-.~!#%]+")
+
+
+def _never_less(original: str, before: str, after: str) -> str:
+    """after, with every token of original that before removed and after kept redacted:
+    a token is a run of characters a secret is made of, and only one a found secret could be
+    (_propagatable) counts."""
+    kept = set(_TOKEN.findall(after))
+    if not kept:
+        return after
+    lost = {t for t in set(_TOKEN.findall(original)) - set(_TOKEN.findall(before))
+            if t in kept and _propagatable(t)}
+    if not lost:
+        return after
+    return _MARKER_OR_TOKEN.sub(lambda m: _R if m.group(0) in lost else m.group(0), after)
+
+
+_MARKER_OR_TOKEN = re.compile(r"\[REDACTED[A-Z-]{0,40}\]|[A-Za-z0-9+/=_\-.~!#%]+")
+
+
+def _json_strings(text: str, depth: int, cut: bool = True) -> str:
     """Secrets inside JSON string values: a service account's private_key, a
     ConfigMap holding a file, a tool result wrapping JSON, NDJSON logs. JSON
     escaping turns a value's newlines into \\n and wraps it in quotes, so the
@@ -609,12 +602,10 @@ def _json_strings(text: str, depth: int) -> str:
     leaked from inside a JSON value: Plumb, MindStone #290 round 3). Each
     literal that decodes to a string is redacted as text of its own (its own
     JSON strings first, to JSON_NEST_MAX deep) and put back, re-encoded, only
-    if that changed it. A literal with no closing quote on its line (the text was
-    cut inside it, or a stray quote opened it) is decoded as far as it goes and put
-    back without one; redaction re-encodes a value only where it changed it. Past
-    the depth, or on a literal that doesn't decode, the text is left to the rules as
-    it stands. A stray quote earlier on a line (5" long) pairs with the next one, so
-    the value after it is left to the rules too."""
+    if that changed it. A literal the text was cut inside (no closing quote) is
+    decoded as far as it goes and put back without one. Past the depth, or on a
+    literal that doesn't decode, the text is left to the rules as it stands. A stray quote earlier on a line (5" long)
+    pairs with the next one, so the value after it is left to the rules too."""
     if depth >= JSON_NEST_MAX or '"' not in text:
         return text
 
@@ -626,8 +617,10 @@ def _json_strings(text: str, depth: int) -> str:
         # inside the value, often just before its closing quote, where the whole secret is
         # still there (16 of 89 went out whole: MindStone #290 round 5). Decode what there
         # is, with an escape the cut split set aside and put back as it was.
-        cut = _cut_literal(lit)
-        body, partial = cut if cut else (lit, "")
+        open_ = _cut_literal(lit)
+        if open_ and (not cut or _backslashes_before(m.string, m.start()) % 2):
+            return lit  # cut strings off; or it opens on an escaped quote, so it isn't one
+        body, partial = open_ if open_ else (lit, "")
         try:
             value = json.loads(body)
         except ValueError:
@@ -635,7 +628,7 @@ def _json_strings(text: str, depth: int) -> str:
         if not isinstance(value, str):
             return lit
         norm = value.replace("\r\n", "\n").replace("\r", "\n")
-        red = _redact_core(_json_strings(norm, depth + 1))
+        red = _redact_core(_json_strings(norm, depth + 1, cut))
         if red == norm:
             return lit
         _note_removed(norm, red)
@@ -644,7 +637,7 @@ def _json_strings(text: str, depth: int) -> str:
             out.encode("utf-8")
         except UnicodeEncodeError:
             out = json.dumps(red)
-        return out[:-1] + partial if cut else out
+        return out[:-1] + partial if open_ else out
 
     return _JSON_STRING.sub(sub, text)
 

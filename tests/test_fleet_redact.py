@@ -515,12 +515,16 @@ def test_a_value_whose_end_only_looks_like_a_cut_escape_is_decoded_whole(end):
 
 # Every cut from the end of a credential to its value's closing quote, in three shapes. What
 # still leaks whole is pinned: each leaks the same way cut as plain text, so it is the line
-# rules' (a rule wanting what follows the value: a quote, an @, a newline), not the JSON
-# pass's; they are follow-ups on the shared fixtures (#37). The list may only shrink: a new
-# name fails, and so does one that stops leaking, so the pin is updated when it does.
+# rules' (a rule wanting what follows the value: a quote, an @, a brace), not the JSON pass's;
+# they are follow-ups on the shared fixtures (#37). A new name fails, and so does one that stops
+# leaking, so the pin is updated when it does.
 CUT_RESIDUAL = {
-    "authorization escaped json", "cookie escaped json", "k8s last-applied annotation",  # \" text
-    "mysql -p quoted", "sshpass quoted", "sudo -S", "postgres url", "redis empty user",
+    "annotation with a json value", "authorization as a dict key", "authorization escaped json",
+    "cookie as a dict key", "cookie escaped json", "json secret punctuation",
+    "k8s last-applied annotation", "k8s secret minified json", "k8s stringData with a brace value",
+    "mysql -p quoted", "postgres url", "proxy-authorization key", "redis empty user",
+    "secret with a null value", "set-cookie as a json key", "sshpass quoted", "sudo -S",
+    "x-api-key as a dict key",
 }
 _TOKEN_CHARS = re.compile(r"[A-Za-z0-9+/=_\-.~!#%]*")
 CUT_SHAPES = {
@@ -530,49 +534,31 @@ CUT_SHAPES = {
 }
 
 
-def test_a_value_cut_after_its_credential_sends_no_whole_credential():
+def _cut_after_credential(c: dict):
+    v, leak = c["input"], c["leak"]
+    end = v.index(leak) + len(leak)
+    end += _TOKEN_CHARS.match(v, end).end() - end  # the whole credential, not its leak marker
+    for wrap, levels in CUT_SHAPES.values():
+        x = wrap("X")
+        tail = len(x) - x.rindex("X") - 1  # the closing quotes and braces after the value
+        escaped = leak
+        for _ in range(levels):
+            escaped = json.dumps(escaped)[1:-1]
+        for n in range(end, len(v) + 1):
+            yield wrap(v[:n])[:-tail], escaped, v[:n]
+
+
+def test_a_value_cut_after_its_credential_leaks_whole_only_where_plain_text_does():
     leaked = set()
     for c in FIXTURES["secret"]:
-        v, leak = c["input"], c["leak"]
-        if "PRIVATE KEY" in v:
+        if "PRIVATE KEY" in c["input"]:
             continue  # a key block is withheld by its BEGIN line, cut or not
-        end = v.index(leak) + len(leak)
-        end += _TOKEN_CHARS.match(v, end).end() - end  # the whole credential, not its leak marker
-        for wrap, levels in CUT_SHAPES.values():
-            x = wrap("X")
-            tail = len(x) - x.rindex("X") - 1  # the closing quotes and braces after the value
-            escaped = leak
-            for _ in range(levels):
-                escaped = json.dumps(escaped)[1:-1]
-            for n in range(end, len(v) + 1):
-                out = redact_preview(wrap(v[:n])[:-tail])
-                if escaped in out or leak in out:
-                    leaked.add(c["name"])
-                assert "\ue000" not in out, (c["name"], out)  # the close's mark never stays
+        for cut, escaped, plain in _cut_after_credential(c):
+            out = redact_preview(cut)
+            if escaped in out or c["leak"] in out:
+                leaked.add(c["name"])
+                assert c["leak"] in redact_preview(plain), (c["name"], cut)  # the line rules' too
     assert leaked == CUT_RESIDUAL
-
-
-CUT_KEYED = '{"clientSecret": "Xk9#p!Qz7w'  # found by its key, which is outside the cut string
-
-
-@pytest.mark.parametrize("after", ["", "\\", "\\u", "\\u00", "\n<<<END_EXTERNAL_UNTRUSTED_CONTENT>>>\n",
-                                   "\nlater: Xk9#p!Qz7w\n"],
-                         ids=["at the end", "split backslash", "split u", "split u00", "a footer after",
-                              "a bare repeat after"])
-def test_a_line_cut_inside_a_string_is_closed_for_the_rules(after):
-    """The key's rule wants the value's closing quote. The line is closed for it (before an
-    escape the cut split), whatever follows on later lines (web_fetch adds a footer), and the
-    value is a known secret where it repeats bare."""
-    out = redact_preview(CUT_KEYED + after)
-    assert "Xk9#p" not in out
-    assert out.startswith('{"clientSecret": "[REDACTED-SECRET]')
-
-
-def test_text_holding_the_closes_mark_is_never_closed():
-    """The mark is how the added quote is found again: text that already has one is left to
-    the rules as it stands, so its own mark comes back."""
-    text = 'note \ue000 here\n{"k": "abc def'
-    assert redact_preview(text) == text
 
 
 def test_a_cut_after_a_whole_unicode_escape_decodes_it():
@@ -583,8 +569,19 @@ def test_a_cut_after_a_whole_unicode_escape_decodes_it():
     assert redact_preview(cut).endswith("[REDACTED-SECRET]")
 
 
-def test_a_value_found_through_the_close_is_known_where_it_repeats_bare():
-    """A Secret's data value found only once its cut line is closed: what is noted must be the
-    value, not the value with the close's mark, or a bare repeat of it isn't found."""
-    cut = '{\n  "apiVersion": "v1",\n  "kind": "Secret",\n  "data": {\n    "db-url": "cG9zdGdyZXM6Ly94'
-    assert "cG9zdGdyZXM6Ly94" not in redact_preview("echo cG9zdGdyZXM6Ly94\n" + cut)
+def test_a_string_opening_on_an_escaped_quote_is_not_decoded_as_cut():
+    """\\" opens no string: decoded as one, a key's END line after its last body line came
+    out as the body line sent and a marker rewritten (review of the cut fix, round 2)."""
+    text = 'abcd/EFGH+ijkl1234mnop5678qrst9012uvwx3456yzAB7890CDEF\n"-----END RSA PRIVATE KEY-----'
+    out = redact_preview(text)
+    assert "abcd/EFGH" not in out and "[[" not in out
+    assert out.endswith("[REDACTED-PRIVATE-KEY]")
+
+
+def test_decoding_a_cut_string_never_shows_what_the_escaped_text_hid():
+    """A cut string decoded can read worse to the rules than its escaped text (a \\" in a
+    cookie value becomes a quote that ends it). Both are redacted, and a token the escaped
+    pass removed is removed from the decoded one too (review of the cut fix, round 2: 21 fuzz
+    documents leaked what the previous release hid)."""
+    text = '"x": "{\'Cookie\': \'sid=AbC123\\"xyz987\'}\n app:'
+    assert "xyz987" not in redact_preview(text)

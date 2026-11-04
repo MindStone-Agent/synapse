@@ -23,14 +23,15 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
 - **Fleet redaction: JSON cut inside a string** (MindStone #290 round 5). A tool that caps its
   output (`web_fetch`'s `maxChars`) can end the text inside a JSON string. An unterminated literal
   was left to the line rules as escaped text, so a cut just before the closing quote sent 16 of
-  the 89 shared secrets whole, and a rule that finds a value by its key (`"clientSecret": "…"`)
-  never saw the quote it ends at. Such a literal is now decoded as far as it goes (an escape the cut
-  split is set aside and kept), redacted, and put back without its quote, and the rules see a line
-  cut inside a string closed, at every level decoded. Swept over every cut from a credential's end
-  to its closing quote, whole credentials sent went from 35 fixtures (on the previous release) to
-  8; each of the 8 leaks the same way cut as plain text (a line rule that wants what follows the
-  value) and is pinned as a follow-up (#37). The same applies to any string with no closing quote on its line, a stray
-  quote's included: what follows it is redacted as the rules would redact it unquoted.
+  the 89 shared secrets whole. Such a literal is now decoded as far as it goes (an escape the cut
+  split is set aside and kept), redacted, and put back without its quote. A string that opens on an
+  escaped quote isn't one and is left as it was. Decoded, a cut string can read worse to the rules
+  than its escaped text did, so both are redacted, and a token the escaped pass removed is removed
+  from the decoded result too: the output never shows what the previous release hid. Swept over
+  every cut from a credential's end to its closing quote, 18 fixtures still send a credential whole;
+  each leaks the same way cut as plain text (a line rule that wants what follows the value) and is
+  pinned as a follow-up (#37). A found secret never rewrites a redaction marker
+  (`[REDACTED-PRIVATE-KEY]` no longer becomes `[[REDACTED-SECRET]…`).
 
 ### Added
 - **Scrollback: older channel history loads on demand** (#15, #21). The API gains
