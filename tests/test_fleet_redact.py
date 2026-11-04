@@ -581,3 +581,10 @@ def test_a_cut_after_a_whole_unicode_escape_decodes_it():
     cut = json.dumps({"k": "password: abcé"})[:-2]
     assert cut.endswith("\\u00e9")
     assert redact_preview(cut).endswith("[REDACTED-SECRET]")
+
+
+def test_a_value_found_through_the_close_is_known_where_it_repeats_bare():
+    """A Secret's data value found only once its cut line is closed: what is noted must be the
+    value, not the value with the close's mark, or a bare repeat of it isn't found."""
+    cut = '{\n  "apiVersion": "v1",\n  "kind": "Secret",\n  "data": {\n    "db-url": "cG9zdGdyZXM6Ly94'
+    assert "cG9zdGdyZXM6Ly94" not in redact_preview("echo cG9zdGdyZXM6Ly94\n" + cut)
