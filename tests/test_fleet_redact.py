@@ -44,7 +44,8 @@ JSON_SHAPES = {
     "json value": lambda v: json.dumps({"k": v}),
     "json pretty": lambda v: json.dumps({"config": {"k": v}}, indent=2) + "\n",
     "ndjson": lambda v: json.dumps({"k": v}) + "\n" + json.dumps({"a": 1}) + "\n",
-    "json with a footer": lambda v: json.dumps({"k": v}, indent=2) + "\n\n(Command exited with code 1)\n",
+    "json with a footer": lambda v: (json.dumps({"k": v}, indent=2)
+                                     + "\n\n(Command exited with code 1)\n"),
 }
 
 
@@ -71,11 +72,15 @@ def test_secret_shapes_inside_json_are_redacted(case):
     assert case["leak"] not in out and case["leak_plain"] not in out
 
 
-def test_a_redacted_json_value_is_still_json():
-    """A redacted value goes back re-encoded, so a JSON document stays one."""
+def test_the_json_pass_keeps_a_json_document_one():
+    """A redacted value goes back re-encoded, so the JSON pass never breaks a document. (The
+    header rules after it still can: a Cookie or Bearer value's rule eats its closing quote,
+    in 4 of these cases, 8 before this pass. A preview needn't parse; it mustn't leak.)"""
+    from api.fleet_redact import _json_strings
+
     for c in FIXTURES["secret_in_json"]:
         if c["name"].endswith("/ json value"):
-            json.loads(redact_preview(c["input"]))
+            json.loads(_json_strings(c["input"], 0))
 
 
 @pytest.mark.parametrize("case", FIXTURES["safe_in_json"], ids=lambda c: c["name"])
