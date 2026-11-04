@@ -1401,3 +1401,30 @@ def test_short_free_text_far_over_its_cap_is_dropped_unread(monkeypatch):
                       "payload": {"task_id": "t", "subject": "word " * 96}}, _now())
     assert ok.payload["subject"] and calls  # at the factor it's still redacted and cut
     assert fleet.SHORT_TEXT_RAW_FACTOR == 4
+
+
+def test_idle_prompt_is_idle_not_needs_you(app_client):
+    """Hearth, from Clint's first look: Claude Code's idle_prompt fires after
+    ~60 s at the prompt, which is an always-on agent's normal idle. It never
+    puts a card in Needs you, and doesn't clear a real prompt that's pending."""
+    from api.db import SessionFactory
+    from api.models import FleetSession
+
+    _clear_limit()
+    tok = _agent("fl-idle-prompt")
+    sid = "s-" + uuid.uuid4().hex
+    t0 = _now() - timedelta(seconds=120)
+
+    def state():
+        with SessionFactory() as db:
+            return db.query(FleetSession).filter_by(session_id=sid).one().state
+
+    _post(app_client, tok, [_ev("turn.ended", sid, ts=_iso(t0)),
+                            _ev("needs_input", sid, ts=_iso(t0 + timedelta(seconds=60)),
+                                payload={"kind": "idle_prompt"})])
+    assert state() == "idle"
+    _post(app_client, tok, [_ev("needs_input", sid, ts=_iso(t0 + timedelta(seconds=70)),
+                                payload={"kind": "permission_prompt", "tool_name": "Bash"}),
+                            _ev("needs_input", sid, ts=_iso(t0 + timedelta(seconds=90)),
+                                payload={"kind": "idle_prompt"})])
+    assert state() == "needs_you"

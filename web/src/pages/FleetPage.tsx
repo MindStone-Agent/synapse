@@ -90,6 +90,15 @@ function money(v: number | null): string {
   return v < 10 ? `$${v.toFixed(2)}` : `$${v.toFixed(0)}`
 }
 
+/** A session's name: its working directory, else (a reporter installed
+ * mid-session never saw session.started) the agent and machine, else the
+ * agent and a short id. */
+function sessionLabel(c: FleetCard): string {
+  if (c.cwd_name) return c.cwd_name
+  if (c.machine) return `@${c.handle} on ${c.machine}`
+  return `@${c.handle} · ${c.session_id.slice(0, 8)}`
+}
+
 function DmLink({ handle, dm }: { handle: string; dm: string | undefined }) {
   if (!dm) {
     return (
@@ -159,7 +168,10 @@ function StatusHeader({
           model <span style={{ color: 'var(--text-strong)' }}>{c.model ?? '—'}</span>
         </span>
         <span style={{ color: 'var(--muted)' }}>
-          cost <span style={{ color: 'var(--text-strong)' }}>{money(c.cost_usd)}</span>
+          <span title="The session's total cost at API prices, as Claude Code reports it; not money spent on a subscription">
+            API-equiv. cost
+          </span>{' '}
+          <span style={{ color: 'var(--text-strong)' }}>{money(c.cost_usd)}</span>
         </span>
         <span style={{ color: 'var(--muted)' }}>
           mode <span style={{ color: 'var(--text-strong)' }}>{c.permission_mode ?? '—'}</span>
@@ -508,7 +520,7 @@ function AgentPanel({
         <>
           {shown.id !== current.id && (
             <p className="flex flex-wrap items-baseline gap-2 font-mono text-[11px]" style={{ color: 'var(--accent-text)' }}>
-              showing a previous session ({shown.cwd_name ?? shown.session_id.slice(0, 8)})
+              showing a previous session ({sessionLabel(shown)})
               <button type="button" className="underline" onClick={() => setViewing(null)}>
                 back to current
               </button>
@@ -530,7 +542,7 @@ function AgentPanel({
             {previous.map((c) => (
               <li key={c.id} className="flex flex-wrap items-baseline gap-x-3 font-mono text-[11px]">
                 <StateChip state={shownState(c, now, rules)} />
-                <span style={{ color: 'var(--text-strong)' }}>{c.cwd_name ?? c.session_id.slice(0, 8)}</span>
+                <span style={{ color: 'var(--text-strong)' }}>{sessionLabel(c)}</span>
                 <span style={{ color: 'var(--muted)' }}>{c.machine ?? ''} · last seen {ago(c.last_event_at, now)}</span>
                 {activity && (
                   <button
