@@ -96,10 +96,10 @@ def test_json_strings_are_decoded_to_the_bound_and_no_further():
 
     v = "db.local:5432:appdb:app:PgP4ssw0rd!\n"
     assert "PgP4ssw0rd" in redact_preview(json.dumps({"k": v}).replace('"', "'"))  # needs decoding
-    for _ in range(JSON_NEST_MAX):
-        v = json.dumps({"k": v})
+    for _ in range(4):  # the bound Hearth set (#31), not JSON_NEST_MAX: a test sized by the
+        v = json.dumps({"k": v})  # constant it checks passes whatever the constant is
         assert "PgP4ssw0rd" not in redact_preview(v)
-    assert _json_strings(v, JSON_NEST_MAX) == v
+    assert JSON_NEST_MAX == 4 and _json_strings(v, JSON_NEST_MAX) == v
 
 
 def test_an_unchanged_json_value_keeps_its_escapes():
