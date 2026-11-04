@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 
@@ -510,3 +511,49 @@ def test_a_value_whose_end_only_looks_like_a_cut_escape_is_decoded_whole(end):
     assert "PgP4ssw0rd" not in out
     assert not out.endswith('"') or end == '"' and out.endswith('\\"')
     assert out.count('"') <= cut.count('"')
+
+
+# Every cut from the end of a credential to its value's closing quote, in three shapes. What
+# still leaks whole is pinned: each leaks the same way cut as plain text, so it is the line
+# rules' (a rule wanting what follows the value: a quote, an @, a newline), not the JSON
+# pass's; they are follow-ups on the shared fixtures (#37). The list may only shrink: a new
+# name fails, and so does one that stops leaking, so the pin is updated when it does.
+CUT_RESIDUAL = {
+    "authorization escaped json", "cookie escaped json", "k8s last-applied annotation",  # \" text
+    "mysql -p quoted", "sshpass quoted", "sudo -S", "postgres url", "redis empty user",
+}
+_TOKEN_CHARS = re.compile(r"[A-Za-z0-9+/=_\-.~!#%]*")
+CUT_SHAPES = {
+    "compact": (lambda v: json.dumps({"k": v}), 1),
+    "pretty": (lambda v: json.dumps({"c": {"k": v}}, indent=2), 1),
+    "nest2": (lambda v: json.dumps({"out": json.dumps({"k": v})}), 2),
+}
+
+
+def test_a_value_cut_after_its_credential_sends_no_whole_credential():
+    leaked = set()
+    for c in FIXTURES["secret"]:
+        v, leak = c["input"], c["leak"]
+        if "PRIVATE KEY" in v:
+            continue  # a key block is withheld by its BEGIN line, cut or not
+        end = v.index(leak) + len(leak)
+        end += _TOKEN_CHARS.match(v, end).end() - end  # the whole credential, not its leak marker
+        for wrap, levels in CUT_SHAPES.values():
+            x = wrap("X")
+            tail = len(x) - x.rindex("X") - 1  # the closing quotes and braces after the value
+            escaped = leak
+            for _ in range(levels):
+                escaped = json.dumps(escaped)[1:-1]
+            for n in range(end, len(v) + 1):
+                out = redact_preview(wrap(v[:n])[:-tail])
+                if escaped in out or leak in out:
+                    leaked.add(c["name"])
+    assert leaked == CUT_RESIDUAL
+
+
+def test_a_cut_after_a_whole_unicode_escape_decodes_it():
+    """\\u00e9 complete before the cut is a character of the value, not a split escape: the
+    value is redacted whole, nothing of it kept after the marker."""
+    cut = json.dumps({"k": "password: abcé"})[:-2]
+    assert cut.endswith("\\u00e9")
+    assert redact_preview(cut).endswith("[REDACTED-SECRET]")

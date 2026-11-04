@@ -37,7 +37,7 @@ def _note(value: str) -> None:
     sink = _SINK.get()
     if sink is None:
         return
-    value = value.strip(" \t\r\n\"'\\,;")
+    value = value.replace(_CLOSE_MARK, "").strip(" \t\r\n\"'\\,;")
     if "[REDACTED" in value or "\n" in value:
         return
     # The value, and the pieces a repeat is likely to carry on its own: the
@@ -502,13 +502,52 @@ def redact_preview(text: str) -> str:
 
 def _redact_core(text: str) -> str:
     """Every rule but the final propagation, on normalised text; what it removes
-    is noted in the current sink."""
-    text = _scrub_bounded_noted(text)
+    is noted in the current sink. A line that ends inside a JSON string (the text
+    was cut there) is closed for the rules and opened again after them."""
+    closed = _close_cut_lines(text)
+    was_cut = closed is not text
+    text = _scrub_bounded_noted(closed)
     for pattern, repl in EXTRA:
         text = pattern.sub(_capturing(repl), text)
     text = _B64_RUN.sub(_long_b64, text)
     text = _k8s_secret_data(text)
-    return _remnants(_key_tail(text))
+    text = _remnants(_key_tail(text))
+    if was_cut:
+        text = text.replace(_CLOSE, "").replace(_CLOSE_MARK, "")
+    return text
+
+
+# Closes a cut JSON string for the rules: the quote they look for after a value
+# ("clientSecret": "<value>"), then a mark that says it was added. A rule that takes
+# the value takes the quote too, or leaves it before the mark; either way both go.
+_CLOSE_MARK = "\ue000"
+_CLOSE = '"' + _CLOSE_MARK
+
+
+def _close_cut_lines(text: str) -> str:
+    """text with each line that ends inside a JSON string literal closed by _CLOSE
+    (before an escape the cut split). The rules want a value's closing quote:
+    {"clientSecret": "Xk9#p! cut there was left whole (review of this fix, round 1). Text
+    already holding the mark is left as it is."""
+    if '"' not in text or _CLOSE_MARK in text:
+        return text
+    lines = text.split("\n")
+    changed = False
+    for k, line in enumerate(lines):
+        if '"' not in line:
+            continue
+        last = None
+        for last in _JSON_STRING.finditer(line):
+            pass
+        if last is None or last.end() != len(line) or _backslashes_before(line, last.start()) % 2:
+            continue  # ends in a closed literal, or the "literal" opens on an escaped quote
+        cut = _cut_literal(last.group(0))
+        if cut is None:
+            continue
+        at = len(line) - len(cut[1])
+        lines[k] = line[:at] + _CLOSE + line[at:]
+        changed = True
+    return "\n".join(lines) if changed else text
 
 
 # A JSON string literal on one line: quotes, then plain characters or escapes. The second
@@ -524,8 +563,9 @@ def _backslashes_before(s: str, i: int) -> int:
 
 
 def _cut_literal(lit: str) -> tuple[str, str] | None:
-    """None for a literal that ends with its closing quote. For one that doesn't (the text was
-    cut inside it), what to decode, closed with a quote, and the escape the cut split, if any:
+    """None for a literal that ends with its closing quote. For one that doesn't (no closing
+    quote on its line: the text was cut inside it, or a stray quote opened it), what to decode,
+    closed with a quote, and the escape a cut split, if any:
     a lone backslash, or \\u and up to three hex digits. A backslash is an escape's start only
     after an even run of them."""
     if len(lit) > 1 and lit.endswith('"') and _backslashes_before(lit, len(lit) - 1) % 2 == 0:
@@ -569,10 +609,12 @@ def _json_strings(text: str, depth: int) -> str:
     leaked from inside a JSON value: Plumb, MindStone #290 round 3). Each
     literal that decodes to a string is redacted as text of its own (its own
     JSON strings first, to JSON_NEST_MAX deep) and put back, re-encoded, only
-    if that changed it. A literal the text was cut inside (no closing quote) is
-    decoded as far as it goes and put back without one. Past the depth, or on a
-    literal that doesn't decode, the text is left to the rules as it stands. A stray quote earlier on a line (5" long)
-    pairs with the next one, so the value after it is left to the rules too."""
+    if that changed it. A literal with no closing quote on its line (the text was
+    cut inside it, or a stray quote opened it) is decoded as far as it goes and put
+    back without one; redaction re-encodes a value only where it changed it. Past
+    the depth, or on a literal that doesn't decode, the text is left to the rules as
+    it stands. A stray quote earlier on a line (5" long) pairs with the next one, so
+    the value after it is left to the rules too."""
     if depth >= JSON_NEST_MAX or '"' not in text:
         return text
 
