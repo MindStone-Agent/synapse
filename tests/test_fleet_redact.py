@@ -616,3 +616,24 @@ def test_a_stray_quote_before_the_open_string_on_its_line_never_hides_it():
     """5" evens the quote count: by structure, the value's quote after : still opens."""
     cut = 'Pasted 5" of output: {"k": "gcloud auth print-access-token\\nya29.a0AfB_byC1d2E3f4G5h6I7j8K9l0MnOpQrStUv'
     assert "ya29.a0AfB" not in redact_preview(cut)
+
+
+@pytest.mark.parametrize("text", [
+    'def area(r):\n    """Return the area of a circle.\n\n    r is the radius.\n    """\n    return 3.14159 * r * r\n',
+    '[tool.example]\ndescription = """\nA long description\nover two lines.\n"""\n',
+    'msg = """one line"""\nnext = 1\n',
+    'five """"" quotes on a line\n',
+], ids=["python docstring", "toml multiline", "one-line triple", "five quotes"])
+def test_a_run_of_three_quotes_opens_no_string(text):
+    """Valid JSON never holds three adjacent unescaped quotes: a run of them opens nothing, so
+    Python and TOML text isn't cut (Cairn's review of #41)."""
+    assert redact_preview(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    'x = """doc"""\n{"clientSecret": "Xk9#p!Qz7w',
+    'x = """ then {"clientSecret": "Xk9#p!Qz7w',
+], ids=["on a later line", "later on the same line"])
+def test_a_cut_string_after_a_triple_quote_is_still_cut(text):
+    out = redact_preview(text)
+    assert "Xk9#p" not in out and out.endswith(CUT)

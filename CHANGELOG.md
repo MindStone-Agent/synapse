@@ -14,6 +14,11 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
 ## [Unreleased]
 
 ### Fixed
+- **Fleet redaction: a `"""` line no longer cuts the preview** (#41 review). The cut at an open
+  JSON string fired on Python and TOML triple quotes: a `"""` line has an odd count of quotes, and
+  such lines made 87 of the 246 false cuts in 3,000 real tool results. Valid JSON never holds three
+  adjacent unescaped quotes, so a run of three or more now opens and closes nothing. It only cuts
+  less, so the output is still main's or a prefix of it.
 - **Fleet redaction: JSON cut inside a string** (MindStone #290 round 5). A tool that caps its
   output (`web_fetch`'s `maxChars`) can end the text inside a JSON string, and an unterminated
   literal reads to the rules as escaped text: cut just before its closing quote, 16 of the 89
