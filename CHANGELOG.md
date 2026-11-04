@@ -24,10 +24,12 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
   and so close or reopen the string in its output: the text's own open line is found as well.
   The open string is the earlier of two readings, by quote parity and by structure (a quote
   opens a string only at a line's start or after `{[,:`), so a stray quote before it on its line
-  doesn't hide it, and where a rule changed the quotes on the open line the cut starts at that
-  line's start. A stray quote in prose (`5" long`) with no closing one opens a string too, and
-  the rest of that output is lost to the preview. Decoding the cut string instead was tried over five review rounds and kept finding
-  regressions; it is a follow-up on #37.
+  that doesn't itself follow `{[,:` (`5" long`) doesn't hide it, and where a rule changed the
+  quotes on the open line the cut starts at that line's start. One that does follow them
+  (`said: "`), before an array's first string or a bare string, still hides it: a follow-up on
+  #37. A stray quote with no closing one opens a string too, and the rest of that output is lost
+  to the preview. Decoding the cut string instead was tried over five review rounds and kept
+  finding regressions; it is a follow-up on #37.
 - **Fleet redaction: secrets inside JSON string values** (#31). JSON escaping turns a value's
   newlines into `\n`, so the line-anchored rules never saw its lines: 16 of the 89 shared fixtures
   leaked from inside a JSON value (a service account's `private_key`, a ConfigMap holding a file,
