@@ -27,7 +27,9 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
   split is set aside and kept), redacted, and put back without its quote. A string that opens on an
   escaped quote isn't one and is left as it was. Decoded, a cut string can read worse to the rules
   than its escaped text did, so both are redacted, and a token the escaped pass removed is removed
-  from the decoded result too: the output never shows what the previous release hid. Swept over
+  from the decoded result too: the output never shows what the previous release hid. A stray
+  quote opens such a string too, so ordinary text after one can be redacted more than before (an
+  IPv6 address read as a pgpass line), never less. Swept over
   every cut from a credential's end to its closing quote, 18 fixtures still send a credential whole;
   each leaks the same way cut as plain text (a line rule that wants what follows the value) and is
   pinned as a follow-up (#37). A found secret never rewrites a redaction marker
