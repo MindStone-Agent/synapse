@@ -68,7 +68,7 @@ Sign-ins through the HTTPS listener get Secure session cookies, and the fleet bo
 
 ### Postgres
 
-SQLite is the default. A Postgres 16 stack is included. It serves the web app on port 8081, so it can run beside the SQLite stack while you evaluate it (unless `.env` sets `SYNAPSE_SUBNET`, which both stacks would then share). Set `SYNAPSE_PG_PASSWORD` in `.env`, then:
+SQLite is the default. A Postgres 16 stack is included. It serves the web app on port 8081, so it can run beside the SQLite stack while you evaluate it. Set `SYNAPSE_PG_PASSWORD` in `.env`, then:
 
 ```bash
 docker compose -p synapse-pg -f docker-compose.postgres.yml up -d --build
