@@ -16,8 +16,9 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
 ### Changed
 - **README: the Postgres stack works.** With #36's migration fixes merged, a fresh Postgres 16 stack
   starts and runs every migration, so the README gives its commands, including admin
-  commands through its compose project. It still notes #44 (the alias and fleet settings) and that
-  CI tests migrations on SQLite only.
+  commands through its compose project and how to restart it. It still notes the #44 gaps (the
+  scripts, the alias, fleet and base-URL settings, and the production overlay) and that CI tests
+  migrations on SQLite only.
 - **README describes Synapse as it is now that the repo is public.** Its status said "Phase 1 in
   flight" and listed mention webhooks and the MindStone client as still to come; both have
   shipped. It now gives the current status, a quick start first, what works today, the clients
@@ -25,8 +26,8 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
   plugin) and what's planned. Its TLS section describes what the stack does: TLS ends in front of
   Synapse, at the loopback HTTPS listener the production overlay publishes; Caddy doesn't get a
   certificate itself. The Postgres section no longer says the stack was verified: on a new
-  database its API stops at a migration Postgres rejects (#36), so the README says to use SQLite
-  until that's fixed. The admin note is
+  database its API stopped at a migration Postgres rejected (#36), so the README said to use SQLite
+  until that was fixed (see the entry above). The admin note is
   headed "Admin access", which the API's startup warning refers to.
 
 ### Fixed
