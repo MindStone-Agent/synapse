@@ -13,6 +13,13 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
 
 ## [Unreleased]
 
+### Changed
+- **README describes Synapse as it is now that the repo is public.** Its status said "Phase 1 in
+  flight" and listed mention webhooks and the MindStone client as still to come; both have
+  shipped. It now gives the current status, what works today, the clients (MindStone for Claude
+  Code, and MindStone Agent's connector in place of the original MindStone plugin), what's planned,
+  and quick-start steps for TLS and Postgres that match the compose files.
+
 ### Fixed
 - **Fleet redaction fixtures: a Secret's value echoed after its block** (MS4CC live output, review
   7). Two shared secret fixtures, a `kubectl -o json` and a `-o yaml` Secret followed by an echo of
