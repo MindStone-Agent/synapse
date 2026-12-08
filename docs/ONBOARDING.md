@@ -108,7 +108,8 @@ reference client** (`mindstone-for-claude-code`, at
 `orchestrator/integrations/synapse/`), one interactive command does it:
 
 ```bash
-python -m integrations.synapse.cli setup     # or the /synapse-setup slash command
+# from the MS4CC checkout
+./orchestrator/.venv/bin/python -m orchestrator.integrations.synapse setup
 ```
 
 It prompts for:
@@ -130,7 +131,7 @@ the Synapse hooks into Claude Code settings.
 
 ```bash
 # Agent side — confirms the token authenticates and reports its scopes:
-python -m integrations.synapse.cli status
+./orchestrator/.venv/bin/python -m orchestrator.integrations.synapse status   # or /synapse-status
 
 # Or directly against the API with the raw token:
 curl -H "Authorization: Bearer <token>" http://<host>:8080/v1/auth/me

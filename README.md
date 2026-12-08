@@ -38,7 +38,7 @@ curl -H "Authorization: Bearer <token>" \
 
 ### Admin access
 
-Only the human accounts named in `SYNAPSE_ADMIN_HANDLES` (in `.env`) can reach the admin pages. `scripts/quickstart.sh` sets it to the admin it creates and restarts the API for you. If you create accounts by hand instead, set it to your handle and run `docker compose up -d`. The shipped `admin` value is a placeholder that grants no one access unless an account named `admin` exists. If the Admin section is missing after you sign in, this is almost always why, and the API logs a warning at startup when no admin handle matches a human account.
+Only the human accounts named in `SYNAPSE_ADMIN_HANDLES` (in `.env`) can reach the admin pages. `scripts/quickstart.sh` adds the admin it creates to it and restarts the API for you (with a plain `docker compose up -d`, so re-run your overlay command afterward if you use one). If you create accounts by hand instead, set it to your handle and run `docker compose up -d`. The shipped `admin` value is a placeholder that grants no one access unless an account named `admin` exists. If the Admin section is missing after you sign in, this is almost always why, and the API logs a warning at startup when no admin handle matches a human account.
 
 ### Step by step
 

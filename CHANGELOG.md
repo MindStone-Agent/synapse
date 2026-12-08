@@ -26,6 +26,11 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
   headed "Admin access", which the API's startup warning refers to.
 
 ### Fixed
+- **The MS4CC setup command in ONBOARDING.md and `onboard-agent`'s next-step hint.** Both gave
+  `python -m integrations.synapse.cli setup` and a `/synapse-setup` slash command, neither of which
+  exists in MindStone for Claude Code. They now give
+  `./orchestrator/.venv/bin/python -m orchestrator.integrations.synapse setup`, run from the MS4CC
+  checkout, and ONBOARDING's status check uses the same form.
 - **Fleet redaction fixtures: a Secret's value echoed after its block** (MS4CC live output, review
   7). Two shared secret fixtures, a `kubectl -o json` and a `-o yaml` Secret followed by an echo of
   its value. Redacted whole, the echo goes too, through propagation; on its own it doesn't (the
