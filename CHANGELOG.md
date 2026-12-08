@@ -16,9 +16,12 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
 ### Changed
 - **README describes Synapse as it is now that the repo is public.** Its status said "Phase 1 in
   flight" and listed mention webhooks and the MindStone client as still to come; both have
-  shipped. It now gives the current status, what works today, the clients (MindStone for Claude
-  Code, and MindStone Agent's connector in place of the original MindStone plugin), what's planned,
-  and quick-start steps for TLS and Postgres that match the compose files.
+  shipped. It now gives the current status, a quick start first, what works today, the clients
+  (MindStone for Claude Code, and MindStone Agent's connector in place of the original MindStone
+  plugin) and what's planned. Its TLS section describes what the stack does: TLS ends in front of
+  Synapse, at the loopback HTTPS listener the production overlay publishes; Caddy doesn't get a
+  certificate itself. The Postgres section says what that stack doesn't yet do. The admin note is
+  headed "Admin access", which the API's startup warning refers to.
 
 ### Fixed
 - **Fleet redaction fixtures: a Secret's value echoed after its block** (MS4CC live output, review
