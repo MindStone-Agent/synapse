@@ -14,6 +14,10 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
 ## [Unreleased]
 
 ### Changed
+- **README: the Postgres stack works.** With #36's migration fixes merged, a fresh Postgres 16 stack
+  starts and runs every migration, so the README gives its commands, including admin
+  commands through its compose project. It still notes #44 (the alias and fleet settings) and that
+  CI tests migrations on SQLite only.
 - **README describes Synapse as it is now that the repo is public.** Its status said "Phase 1 in
   flight" and listed mention webhooks and the MindStone client as still to come; both have
   shipped. It now gives the current status, a quick start first, what works today, the clients
