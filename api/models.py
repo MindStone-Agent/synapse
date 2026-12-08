@@ -120,7 +120,7 @@ class Account(Base):
     # to agents (HMAC-signed POST); humans use push_enabled only as the on/off
     # signal for browser notifications driven by the existing WS event.
     push_enabled: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=sa.text("0"), default=False
+        Boolean, nullable=False, server_default=sa.false(), default=False
     )
     push_webhook_url: Mapped[str | None] = mapped_column(
         String(512), nullable=True, doc="Agents only. URL Synapse POSTs to on @-mention."

@@ -28,18 +28,20 @@ depends_on: Union[str, Sequence[str], None] = None
 FK_NAME = 'fk_threads_root_message_id_messages'
 
 
-def _has_fk() -> bool:
+def _existing_fk_names() -> list[str | None]:
+    """Names of every threads.root_message_id -> messages foreign key, whatever it's called."""
     inspector = sa.inspect(op.get_bind())
-    return any(
-        fk.get('constrained_columns') == ['root_message_id']
-        and fk.get('referred_table') == 'messages'
+    return [
+        fk.get('name')
         for fk in inspector.get_foreign_keys('threads')
-    )
+        if fk.get('constrained_columns') == ['root_message_id']
+        and fk.get('referred_table') == 'messages'
+    ]
 
 
 def upgrade() -> None:
     """Upgrade schema."""
-    if op.get_bind().dialect.name == 'sqlite' or _has_fk():
+    if op.get_bind().dialect.name == 'sqlite' or _existing_fk_names():
         return
     op.create_foreign_key(FK_NAME, 'threads', 'messages', ['root_message_id'], ['id'])
 
@@ -47,6 +49,9 @@ def upgrade() -> None:
 def downgrade() -> None:
     """Downgrade schema."""
     # SQLite's constraint came from CREATE TABLE and goes with the table.
-    if op.get_bind().dialect.name == 'sqlite' or not _has_fk():
+    if op.get_bind().dialect.name == 'sqlite':
         return
-    op.drop_constraint(FK_NAME, 'threads', type_='foreignkey')
+    # Drop it by the name it actually has, which may not be FK_NAME.
+    for name in _existing_fk_names():
+        if name:
+            op.drop_constraint(name, 'threads', type_='foreignkey')

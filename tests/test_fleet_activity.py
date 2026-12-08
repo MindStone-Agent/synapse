@@ -674,7 +674,7 @@ def test_check_db_reports_auto_vacuum(app_client):
 
     rc_out = _admin("check-db")
     if not os.environ["SYNAPSE_DATABASE_URL"].startswith("sqlite"):
-        # The Postgres CI job (#36): the SQLite pragmas don't apply there.
+        # On Postgres (#36), the SQLite pragmas don't apply.
         assert rc_out == {"dialect": "postgresql"}
         return
     assert rc_out["dialect"] == "sqlite"
