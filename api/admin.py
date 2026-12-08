@@ -283,8 +283,8 @@ def cmd_onboard_agent(args: argparse.Namespace) -> int:
                 "_warning": "This is the only time the raw token is shown. Store it now.",
                 "_next": (
                     "Wire the client on the agent's box with this token. MS4CC "
-                    "reference client: `/synapse-setup` (or `python -m "
-                    "integrations.synapse.cli setup`) — base_url=<this server>, "
+                    "reference client, from its checkout: `./orchestrator/.venv/bin/python -m "
+                    "orchestrator.integrations.synapse setup` — base_url=<this server>, "
                     f"handle={acc.handle}, channels={','.join(channels)}."
                 ),
             }
