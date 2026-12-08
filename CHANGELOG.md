@@ -20,7 +20,9 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
   (MindStone for Claude Code, and MindStone Agent's connector in place of the original MindStone
   plugin) and what's planned. Its TLS section describes what the stack does: TLS ends in front of
   Synapse, at the loopback HTTPS listener the production overlay publishes; Caddy doesn't get a
-  certificate itself. The Postgres section says what that stack doesn't yet do. The admin note is
+  certificate itself. The Postgres section no longer says the stack was verified: on a new
+  database its API stops at a migration Postgres rejects (#36), so the README says to use SQLite
+  until that's fixed. The admin note is
   headed "Admin access", which the API's startup warning refers to.
 
 ### Fixed
