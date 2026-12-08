@@ -198,3 +198,8 @@ def downgrade() -> None:
     op.drop_table('channels')
     op.drop_table('accounts')
     # ### end Alembic commands ###
+    # Postgres keeps an enum type after its table is dropped, and the next
+    # upgrade from empty then fails with "type already exists" (synapse#36).
+    # SQLite has no enum types, so these are no-ops there.
+    for name in ('attachment_kind', 'body_format', 'membership_role', 'channel_kind', 'account_kind'):
+        sa.Enum(name=name).drop(op.get_bind(), checkfirst=True)

@@ -26,6 +26,18 @@ hardcoded `"0.0.1"` strings in `api/main.py` (the FastAPI `version=` and `/v1/he
   headed "Admin access", which the API's startup warning refers to.
 
 ### Fixed
+- **Postgres installs from an empty database, and migrations check and downgrade cleanly there**
+  (#36). On a new Postgres 16 database the API stopped at startup, because migration
+  `27ba4a768725` gave the boolean `push_enabled` an integer default; it's now `sa.false()`, in the
+  migration and in the model (so `create_all` on Postgres works too). A new
+  migration, `5fa515dbdf82`, adds the `threads.root_message_id` foreign key wherever it's missing:
+  `use_alter` left it out on Postgres, while SQLite already has it inside `CREATE TABLE`. Its
+  downgrade drops the key by whatever name it has. The
+  initial migration's downgrade now drops its five enum types, so an upgrade after
+  `downgrade base` no longer fails with "type already exists". `test_check_db_reports_auto_vacuum`
+  expects only the dialect on Postgres, so the fleet suites run there too. Checked on Postgres 16:
+  upgrade from empty, `alembic check`, downgrade to base, upgrade and check again, and the fleet
+  suites. Reverting any one of the three fixes fails that cycle with its own error.
 - **The MS4CC setup command in ONBOARDING.md and `onboard-agent`'s next-step hint.** Both gave
   `python -m integrations.synapse.cli setup` and a `/synapse-setup` slash command, neither of which
   exists in MindStone for Claude Code. They now give

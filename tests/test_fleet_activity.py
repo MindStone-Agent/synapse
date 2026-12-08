@@ -670,7 +670,13 @@ def test_gate_through_uvicorn_proxy_headers_trusts_only_the_proxy(activity_on):
 
 
 def test_check_db_reports_auto_vacuum(app_client):
+    import os
+
     rc_out = _admin("check-db")
+    if not os.environ["SYNAPSE_DATABASE_URL"].startswith("sqlite"):
+        # On Postgres (#36), the SQLite pragmas don't apply.
+        assert rc_out == {"dialect": "postgresql"}
+        return
     assert rc_out["dialect"] == "sqlite"
     assert rc_out["auto_vacuum"] in ("none", "full", "incremental")
 
